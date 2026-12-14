@@ -116,7 +116,8 @@ object WindowsVm {
             "-monitor", "none", "-serial", "none",
         )
         iso(ctx)?.let {
-            args += listOf("-device", "usb-storage,drive=install", "-drive", "if=none,id=install,format=raw,media=cdrom,readonly=on,file=${it.path}")
+            val isoPath = it.path.replace(",", ",,")
+            args += listOf("-device", "usb-storage,drive=install", "-drive", "if=none,id=install,format=raw,media=cdrom,readonly=on,file=$isoPath")
         }
         if (File(d, "setup.iso").exists()) {
             args += listOf("-device", "usb-storage,drive=setup", "-drive", "if=none,id=setup,format=raw,media=cdrom,readonly=on,file=$d/setup.iso")

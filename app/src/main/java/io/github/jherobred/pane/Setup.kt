@@ -1,6 +1,7 @@
 package io.github.jherobred.pane
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -48,6 +49,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -92,6 +94,8 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
                 Text("Set up Windows 11", color = Pane.Ink, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(28.dp))
+            DeviceCheck()
+            Spacer(Modifier.height(20.dp))
             Steps(step)
             Spacer(Modifier.height(28.dp))
             AnimatedContent(
@@ -114,6 +118,42 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DeviceCheck() {
+    val ctx = LocalContext.current
+    val memory = remember(ctx) {
+        val manager = ctx.getSystemService(ActivityManager::class.java)
+        ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
+    }
+    val guestMemory = WindowsVm.settings(ctx).ramMb
+    val freeBytes by produceState(StatFs(ctx.filesDir.path).availableBytes, ctx) {
+        while (true) {
+            value = StatFs(ctx.filesDir.path).availableBytes
+            delay(3_000)
+        }
+    }
+    val storageLow = freeBytes < 30_000_000_000L
+    val memoryLow = guestMemory < 4096 || memory.totalMem < 7_000L * 1024 * 1024
+
+    Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(16.dp)) {
+        Text("Device check", color = Pane.Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            "%.1f GB RAM in Android · %.1f GiB assigned to Windows".format(memory.totalMem / 1e9, guestMemory / 1024.0),
+            color = if (memoryLow) Pane.Amber else Pane.Dim, fontSize = 13.sp,
+        )
+        Text(
+            "%.1f GB free for the virtual machine".format(freeBytes / 1e9),
+            color = if (storageLow) Pane.Amber else Pane.Dim, fontSize = 13.sp,
+        )
+        if (memoryLow || storageLow) {
+            Text(
+                "For this preview, aim for a phone with 8 GB RAM, 4 GiB assigned to Windows and about 30 GB free after downloading the ISO.",
+                color = Pane.Amber, fontSize = 13.sp,
+            )
         }
     }
 }

@@ -1,3 +1,7 @@
+# Windows on Android
+
+This project builds on Pane 0.1.2 and adds a device check before Windows installation. See the [Russian setup and build guide](README-ru.md) for the preview APK.
+
 # Pane
 
 Genuine Windows 11 on an Android phone or tablet, in one app. Open Pane, pick Windows 11, and it boots. No root, no PC, no dual boot.
