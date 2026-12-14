@@ -30,14 +30,32 @@ class VmService : Service() {
         private const val SHUTDOWN = "shutdown"
         private const val KILL = "kill"
 
-        fun start(ctx: Context) = ctx.startForegroundService(Intent(ctx, VmService::class.java))
+        @Volatile var active: WindowsVm? = null
+            private set
+
+        fun busy() = state.value.let { it is VmState.Running || it is VmState.Starting }
+
+        fun start(ctx: Context, machine: WindowsVm) {
+            if (!WindowsVm.preparation.tryLock()) return
+            try {
+                if (busy() || !machine.isCreated(ctx)) return
+                active = machine
+                machine.select(ctx)
+                state.value = VmState.Starting
+                ctx.startForegroundService(Intent(ctx, VmService::class.java).putExtra("machine", machine.id))
+            } catch (e: Exception) {
+                state.value = VmState.Failed(e.localizedMessage ?: "Не удалось запустить машину.")
+            } finally {
+                WindowsVm.preparation.unlock()
+            }
+        }
         fun shutdown(ctx: Context) = ctx.startService(Intent(ctx, VmService::class.java).setAction(SHUTDOWN))
         fun kill(ctx: Context) = ctx.startService(Intent(ctx, VmService::class.java).setAction(KILL))
 
         /** One QMP command on a fresh connection. QMP is QEMU's JSON control socket. */
-        fun qmp(ctx: Context, command: String, args: String = "{}") {
+        private fun qmp(ctx: Context, machine: WindowsVm, command: String, args: String = "{}") {
             LocalSocket().use { s ->
-                s.connect(LocalSocketAddress(File(WindowsVm.dir(ctx), "qmp.sock").path, LocalSocketAddress.Namespace.FILESYSTEM))
+                s.connect(LocalSocketAddress(File(machine.dir(ctx), "qmp.sock").path, LocalSocketAddress.Namespace.FILESYSTEM))
                 val r = s.inputStream.bufferedReader()
                 val w = s.outputStream.bufferedWriter()
                 r.readLine() // greeting
@@ -61,45 +79,49 @@ class VmService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val machine = active ?: run {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
-            SHUTDOWN -> thread { runCatching { qmp(this, "system_powerdown") } }
+            SHUTDOWN -> thread { runCatching { qmp(this, machine, "system_powerdown") } }
             KILL -> {
                 val target = process
                 killed = true
                 // proot shrugs off SIGTERM. Ask QEMU to quit; SIGKILL proot (and its children) if that fails.
                 thread {
                     if (target == null || process !== target) return@thread
-                    runCatching { qmp(this, "quit") }
+                    runCatching { qmp(this, machine, "quit") }
                     Thread.sleep(3000)
                     if (process === target) target.destroyForcibly()
                 }
             }
-            else -> if (process == null && !launching) {
+            else -> if (process == null && !launching && intent?.getStringExtra("machine") == machine.id) {
                 launching = true
                 killed = false
-                startForeground(1, notification("Starting Windows 11"))
+                startForeground(1, notification("Запуск · " + machine.name(this)))
                 state.value = VmState.Starting
-                thread(name = "qemu-launch") { launch(); launching = false }
+                thread(name = "qemu-launch") { launch(machine); launching = false }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun launch() {
-        val dir = WindowsVm.dir(this)
+    private fun launch(machine: WindowsVm) {
+        val dir = machine.dir(this)
         File(dir, "vnc.sock").delete()
         File(dir, "qmp.sock").delete()
         // Until Windows is on the disk: clean firmware settings (0.1.0 saved a boot list that skips the
         // installer disc) and a freshly built setup disc (0.1.0 and 0.1.1 shipped a broken driver folder).
-        val fresh = WindowsVm.isDiskFresh(this)
+        val fresh = machine.isDiskFresh(this)
         val firmwareLog = File(dir, "uefi.log")
         val p = try {
             if (fresh) {
                 firmwareLog.delete()
-                WindowsVm.resetFirmware(this)
-                WindowsVm.prepareSetupDisc(this)
+                machine.resetFirmware(this)
+                machine.prepareSetupDisc(this)
             }
-            Engine.proot(this, WindowsVm.qemuArgs(this), WindowsVm.binds(this)).start()
+            Engine.proot(this, machine.qemuArgs(this), machine.binds(this)).start()
         } catch (e: Exception) {
             finish("Ошибка запуска. ${e.message}")
             return
@@ -140,14 +162,14 @@ class VmService : Service() {
                 if (vnc.exists()) {
                     val session = VmState.Running(System.currentTimeMillis(), autoEnter = fresh)
                     if (!state.compareAndSet(VmState.Starting, session)) return@thread
-                    getSystemService(NotificationManager::class.java).notify(1, notification("Windows 11 is running"))
+                    getSystemService(NotificationManager::class.java).notify(1, notification("Работает · " + machine.name(this)))
                     // The installer's "Press any key to boot from CD or DVD" times out in a few seconds.
                     // Slow phones may reach the prompt late. Stop sending keys shortly after the
                     // firmware starts a boot entry, but keep watching for a fallback to PXE.
                     var startedAt: Int? = null
                     var current = session
                     if (fresh) repeat(200) { tick ->
-                        if (process !== p || !WindowsVm.isDiskFresh(this)) return@thread
+                        if (process !== p || !machine.isDiskFresh(this)) return@thread
                         val bootLog = runCatching {
                             RandomAccessFile(firmwareLog, "r").use { log ->
                                 val size = log.length()
@@ -168,7 +190,7 @@ class VmService : Service() {
                             current = watching
                         }
                         if (current.autoEnter) {
-                            runCatching { qmp(this, "send-key", """{"keys":[{"type":"qcode","data":"ret"}]}""") }
+                            runCatching { qmp(this, machine, "send-key", """{"keys":[{"type":"qcode","data":"ret"}]}""") }
                         }
                         Thread.sleep(1500)
                     }
@@ -180,11 +202,12 @@ class VmService : Service() {
     }
 
     private fun finish(error: String?) {
+        ImageDownloads.releaseUnused(this)
         process = null
         wakeLock?.takeIf { it.isHeld }?.release()
-        state.value = error?.let { VmState.Failed(it) } ?: VmState.Stopped
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+        state.value = error?.let { VmState.Failed(it) } ?: VmState.Stopped
     }
 
     override fun onDestroy() {

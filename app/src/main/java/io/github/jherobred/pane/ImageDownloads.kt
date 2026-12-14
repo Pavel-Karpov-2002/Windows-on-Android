@@ -2,8 +2,9 @@ package io.github.jherobred.pane
 
 import android.app.DownloadManager
 import android.content.Context
-import android.net.Uri
 import android.os.Environment
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import java.io.File
 import java.net.URI
 import java.util.UUID
@@ -66,14 +67,18 @@ internal object ImageDownloads {
     fun start(ctx: Context, kind: Kind, request: Request) {
         clear(ctx, kind)
         val relativePath = "${UUID.randomUUID()}/${kind.name.lowercase()}.${kind.extension}"
-        val job = DownloadManager.Request(Uri.parse(request.url))
+        val job = DownloadManager.Request(request.url.toUri())
             .setTitle(request.filename)
             .setAllowedOverRoaming(false)
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationInExternalFilesDir(ctx, Environment.DIRECTORY_DOWNLOADS, relativePath)
         val id = manager(ctx).enqueue(job)
-        prefs(ctx, kind).edit().putLong("id", id).putString("path", relativePath)
-            .putString("name", request.filename).putLong("bytes", request.expectedBytes).apply()
+        prefs(ctx, kind).edit {
+            putLong("id", id)
+            putString("path", relativePath)
+            putString("name", request.filename)
+            putLong("bytes", request.expectedBytes)
+        }
     }
 
     fun state(ctx: Context, kind: Kind): State {
@@ -115,10 +120,34 @@ internal object ImageDownloads {
         } ?: State.Failed("Системный загрузчик Android недоступен.")
     }
 
+    // Multiple machines can share a read-only ISO. Changing the download selection must
+    // not remove the file while a VM still needs it, including an older 0.2.x installation.
+    fun inUse(ctx: Context, file: File) = WindowsVm.store(ctx).ids().any { id ->
+        val vm = WindowsVm(id)
+        !vm.isInstalled(ctx) && vm.installer(ctx)?.canonicalFile == file.canonicalFile
+    }
+
+    fun releaseUnused(ctx: Context) = runCatching {
+        val retained = ctx.getSharedPreferences("retained_isos", Context.MODE_PRIVATE)
+        for ((key, path) in retained.all) {
+            if (path is String && !inUse(ctx, File(path))) {
+                manager(ctx).remove(key.toLong())
+                retained.edit { remove(key) }
+            }
+        }
+    }.getOrNull()
+
     fun clear(ctx: Context, kind: Kind) {
         val saved = prefs(ctx, kind)
         val id = saved.getLong("id", -1)
-        if (id != -1L) manager(ctx).remove(id)
-        saved.edit().clear().apply()
+        if (id != -1L) {
+            val current = if (kind == Kind.ISO) state(ctx, kind) as? State.Ready else null
+            if (current != null && inUse(ctx, current.file)) {
+                ctx.getSharedPreferences("retained_isos", Context.MODE_PRIVATE).edit {
+                    putString(id.toString(), current.file.path)
+                }
+            } else manager(ctx).remove(id)
+        }
+        saved.edit { clear() }
     }
 }

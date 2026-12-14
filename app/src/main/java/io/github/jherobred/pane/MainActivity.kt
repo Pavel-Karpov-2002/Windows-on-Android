@@ -20,15 +20,25 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        private var recovered = false
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Pane is always dark, so system bar icons are always light.
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
+        if (!recovered) {
+            WindowsVm.store(this).recover()
+            recovered = true
+        }
         Engine.refresh(this)
         val running = VmService.state.value.let { it is VmState.Running || it is VmState.Starting }
         setContent {
             PaneTheme {
                 var screen by rememberSaveable { mutableStateOf(if (running) "machine" else "home") }
+                var targetId by rememberSaveable { mutableStateOf(VmStore.LEGACY) }
+                var operation by rememberSaveable { mutableStateOf(SetupAction.CREATE) }
                 BackHandler(screen != "home") { screen = "home" }
                 AnimatedContent(
                     screen,
@@ -39,9 +49,13 @@ class MainActivity : ComponentActivity() {
                     label = "screen",
                 ) { s ->
                     when (s) {
-                        "setup" -> SetupScreen(onBack = { screen = "home" }, onStarted = { screen = "machine" })
+                        "setup" -> SetupScreen(WindowsVm(targetId), operation, onBack = { screen = "home" }, onStarted = { screen = "machine" })
                         "machine" -> MachineScreen(onHome = { screen = "home" })
-                        else -> HomeScreen(onSetup = { screen = "setup" }, onOpen = { screen = "machine" })
+                        else -> HomeScreen(onSetup = { id, action ->
+                            targetId = id
+                            operation = action
+                            screen = "setup"
+                        }, onOpen = { screen = "machine" })
                     }
                 }
             }

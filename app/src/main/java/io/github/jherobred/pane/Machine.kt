@@ -61,6 +61,7 @@ import java.io.File
 fun MachineScreen(onHome: () -> Unit) {
     val ctx = LocalContext.current
     val vm by VmService.state.collectAsState()
+    val machine = remember { VmService.active ?: WindowsVm.selected(ctx) }
     var view by remember { mutableStateOf<VncView?>(null) }
     var booted by remember { mutableStateOf(false) }
     var bar by remember { mutableStateOf(true) }
@@ -69,7 +70,7 @@ fun MachineScreen(onHome: () -> Unit) {
     var keyboard by remember { mutableStateOf(false) }
     var trackpad by remember { mutableStateOf(true) }
     var sticky by remember { mutableStateOf(emptySet<Int>()) }
-    var installed by remember { mutableStateOf(WindowsVm.isInstalled(ctx)) }
+    var installed by remember { mutableStateOf(machine.isInstalled(ctx)) }
 
     FullScreen()
     LaunchedEffect(vm) {
@@ -78,10 +79,10 @@ fun MachineScreen(onHome: () -> Unit) {
     // Also press Enter through the screen connection while the disk is empty, for the installer's "Press any
     // key to boot from CD or DVD". The service does the same over QMP; this path is the one proven on phones.
     LaunchedEffect(vm) {
-        if ((vm as? VmState.Running)?.autoEnter == true && WindowsVm.isDiskFresh(ctx)) {
+        if ((vm as? VmState.Running)?.autoEnter == true && machine.isDiskFresh(ctx)) {
             repeat(200) {
                 delay(1500)
-                if (!WindowsVm.isDiskFresh(ctx)) return@LaunchedEffect
+                if (!machine.isDiskFresh(ctx)) return@LaunchedEffect
                 view?.tap(Keys.ENTER)
             }
         }
@@ -96,7 +97,7 @@ fun MachineScreen(onHome: () -> Unit) {
                 VncView(c).apply {
                     onFirstFrame = { booted = true }
                     onStickyChanged = { sticky = it }
-                    connect(File(WindowsVm.dir(c), "vnc.sock").path)
+                    connect(File(machine.dir(c), "vnc.sock").path)
                     view = this
                     requestFocus()
                 }
@@ -115,7 +116,7 @@ fun MachineScreen(onHome: () -> Unit) {
                         BootLoader()
                         Spacer(Modifier.height(28.dp))
                         AnimatedContent(
-                            if (vm is VmState.Running) "Booting Windows 11" else "Starting the engine",
+                            if (vm is VmState.Running) "Загрузка · " + machine.name(ctx) else "Запуск эмулятора",
                             transitionSpec = { (slideInVertically { it } + fadeIn()) togetherWith (slideOutVertically { -it } + fadeOut()) },
                             label = "status",
                         ) { Text(it, color = Pane.Ink, fontSize = 20.sp, fontWeight = FontWeight.Light) }
@@ -209,7 +210,7 @@ fun MachineScreen(onHome: () -> Unit) {
                 } else {
                     GhostButton("Установка из UEFI") { view?.type("fs1:\\efi\\boot\\bootaa64.efi\n") }
                     GhostButton("Вижу рабочий стол") {
-                        WindowsVm.markInstalled(ctx)
+                        machine.markInstalled(ctx)
                         installed = true
                     }
                 }

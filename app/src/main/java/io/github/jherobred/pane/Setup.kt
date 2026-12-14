@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.core.net.toUri
 import android.os.StatFs
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
@@ -34,7 +35,9 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import java.io.File
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
@@ -83,13 +86,22 @@ private enum class SetupMode(val heading: String) {
     CUSTOM("Установка из ISO"),
 }
 
+internal enum class SetupAction { CREATE, RECREATE, REPLACE_ISO }
+
 @Composable
-fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
+internal fun SetupScreen(machine: WindowsVm, action: SetupAction, onBack: () -> Unit, onStarted: () -> Unit) {
     val context = LocalContext.current
     val appContext = context.applicationContext
     val engine by Engine.state.collectAsState()
     val scope = rememberCoroutineScope()
-    val replacing = rememberSaveable { WindowsVm.isCreated(context) }
+    val replacing = action == SetupAction.REPLACE_ISO
+    val recreate = action == SetupAction.RECREATE
+    val store = remember { WindowsVm.store(context) }
+    val original = remember { machine.name(context) }
+    var title by rememberSaveable { mutableStateOf(if (recreate || replacing) original else store.suggestedName()) }
+    val nameValid = remember(title) { store.available(machine.id, title) }
+    var confirm by remember { mutableStateOf(false) }
+    val previousIso = remember { if (recreate) machine.installer(context) else null }
     var mode by rememberSaveable { mutableStateOf(if (replacing) SetupMode.CUSTOM else null) }
     var mediaUri by rememberSaveable { mutableStateOf<String?>(null) }
     var mediaName by rememberSaveable { mutableStateOf("") }
@@ -110,6 +122,50 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
         }
     }
 
+    fun submit() {
+        if (busy) return
+        val uri = requireNotNull(mediaUri).toUri()
+        busy = true
+        progress = -1f
+        error = null
+        scope.launch {
+            try {
+                if (!Engine.isReady(appContext)) Engine.install(appContext)
+                check(Engine.isReady(appContext)) {
+                    (Engine.state.value as? Engine.State.Failed)?.message ?: "Не удалось установить QEMU."
+                }
+                if (replacing) {
+                    machine.replaceInstaller(appContext, uri, mediaName) { progress = it }
+                } else if (mode == SetupMode.READY) {
+                    machine.importDisk(appContext, uri, title, recreate) { progress = it }
+                    if (uri.scheme == "file") withContext(Dispatchers.IO) {
+                        runCatching { ImageDownloads.clear(appContext, ImageDownloads.Kind.DISK) }
+                    }
+                } else {
+                    machine.create(appContext, uri, title, recreate, mediaName, edition, account.trim(), password) { progress = it }
+                }
+                VmService.start(context, machine)
+                onStarted()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.localizedMessage ?: "Подготовка образа завершилась ошибкой."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("Пересоздать «$original»?") },
+        text = { Text("После подготовки нового диска все файлы на старом диске этой машины будут удалены. Другие машины сохранятся.") },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } },
+        confirmButton = {
+            TextButton(onClick = { confirm = false; submit() }) { Text("Пересоздать", color = Pane.Danger) }
+        },
+    )
+
     BackHandler { goBack() }
     val scroll = rememberScrollState()
     LaunchedEffect(mode, mediaUri) { scroll.scrollTo(0) }
@@ -124,10 +180,34 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
                 Icon(Glyphs.Back, null, Modifier.size(18.dp))
                 Text("Назад")
             }
-            Text(if (replacing) "Замена ISO" else mode?.heading ?: "Добавить Windows", Modifier.semantics { heading() },
+            Text(if (replacing) "Замена ISO" else mode?.heading ?: if (recreate) "Пересоздать машину" else "Новая машина", Modifier.semantics { heading() },
                 fontSize = 29.sp, lineHeight = 34.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.SemiBold)
+            if (mode == null) {
+                OutlinedTextField(
+                    title, { title = it.take(40) }, label = { Text("Название машины") },
+                    singleLine = true, shape = ActionShape, modifier = Modifier.fillMaxWidth(),
+                    isError = !nameValid,
+                )
+                if (!nameValid) Text("Укажите уникальное имя машины.", color = Pane.Danger)
+                if (recreate) {
+                    Text("После подтверждения новый диск заменит диск «$original». Настройки памяти и процессора сохранятся.",
+                        color = Pane.Amber)
+                }
+            } else {
+                Text(title.trim(), color = Pane.Accent, fontWeight = FontWeight.Medium)
+            }
             when {
+                mode == null && !nameValid -> Unit
                 mode == null -> {
+                    if (previousIso != null) {
+                        OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp), shape = ActionShape,
+                            onClick = {
+                                mode = SetupMode.CUSTOM
+                                mediaUri = Uri.fromFile(previousIso).toString()
+                                mediaName = File(machine.dir(context), "installer.name").takeIf { it.isFile }?.readText()
+                                    ?: previousIso.name
+                            }) { Text("Использовать прежний ISO") }
+                    }
                     SectionTitle("Уже установлена")
                     Column(Modifier.clip(RoundedCornerShape(18.dp)).background(Surface)) {
                         SetupChoice(Glyphs.Play, "Windows 11 Pro English", "Подключите свой диск QCOW2 по ссылке или из файла.") {
@@ -146,7 +226,7 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
                             mode = SetupMode.CUSTOM
                         }
                     }
-                    DeviceCheck()
+                    DeviceCheck(machine)
                 }
                 mediaUri == null -> {
                     val current = requireNotNull(mode)
@@ -209,40 +289,11 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
                             modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = ActionShape,
                             enabled = fromDisk || account.isNotBlank(),
                             onClick = {
-                                val uri = Uri.parse(requireNotNull(mediaUri))
-                                busy = true
-                                progress = -1f
-                                error = null
-                                scope.launch {
-                                    try {
-                                        if (!Engine.isReady(appContext)) Engine.install(appContext)
-                                        check(Engine.isReady(appContext)) {
-                                            (Engine.state.value as? Engine.State.Failed)?.message ?: "Не удалось установить QEMU."
-                                        }
-                                        if (replacing) {
-                                            WindowsVm.replaceInstaller(appContext, uri) { progress = it }
-                                        } else if (fromDisk) {
-                                            WindowsVm.importDisk(appContext, uri) { progress = it }
-                                            if (uri.scheme == "file") withContext(Dispatchers.IO) {
-                                                runCatching { ImageDownloads.clear(appContext, ImageDownloads.Kind.DISK) }
-                                            }
-                                        } else {
-                                            WindowsVm.create(appContext, uri, mediaName, edition, account.trim(), password) { progress = it }
-                                        }
-                                        VmService.start(context)
-                                        onStarted()
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        error = e.localizedMessage ?: "Подготовка образа завершилась ошибкой."
-                                    } finally {
-                                        busy = false
-                                    }
-                                }
+                                if (recreate) confirm = true else submit()
                             },
-                        ) { Text(if (replacing) "Заменить ISO и запустить" else if (fromDisk) "Импортировать и запустить" else "Установить Windows 11 ${edition.label}") }
+                        ) { Text(if (replacing) "Заменить ISO и запустить" else if (recreate) "Пересоздать и запустить" else if (fromDisk) "Импортировать и запустить" else "Установить Windows 11 ${edition.label}") }
                     }
-                    DeviceCheck()
+                    DeviceCheck(machine)
                 }
             }
         }
@@ -340,7 +391,7 @@ private fun ImageSourceScreen(mode: SetupMode, onSelect: (Uri, String) -> Unit) 
 
     fun openMicrosoftInBrowser() {
         try {
-            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(MicrosoftIso)))
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, MicrosoftIso.toUri()))
         } catch (_: Exception) {
             error = "Откройте microsoft.com/software-download/windows11arm64 в браузере."
         }
@@ -398,11 +449,15 @@ private fun ImageSourceScreen(mode: SetupMode, onSelect: (Uri, String) -> Unit) 
             is ImageDownloads.State.Ready -> {
                 ImageSummary("Загрузка завершена", state.name)
                 val matching = !quick || state.name == WindowsMedia.ENGLISH.filename
-                if (!matching) Text("Скачан другой ISO. Откройте его через выбор выпуска или удалите, чтобы скачать English (US).", color = Secondary)
+                if (!matching) Text("Скачан другой ISO. Откройте его через выбор выпуска или выберите другой образ для загрузки English (US).", color = Secondary)
                 Button(enabled = matching, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp), shape = ActionShape, onClick = { onSelect(Uri.fromFile(state.file), state.name) }) {
                     Text(if (kind == ImageDownloads.Kind.DISK) "Использовать скачанный диск" else "Использовать скачанный ISO")
                 }
-                TextButton(onClick = { changeDownload { ImageDownloads.clear(ctx, kind) } }) { Text("Удалить скачанный файл") }
+                val shared = kind == ImageDownloads.Kind.ISO && ImageDownloads.inUse(ctx, state.file)
+                if (shared) Text("Этот образ подключён к машине. При выборе другого ISO прежний файл сохранится.", color = Secondary)
+                TextButton(onClick = { changeDownload { ImageDownloads.clear(ctx, kind) } }) {
+                    Text(if (shared) "Выбрать другой ISO" else "Удалить скачанный файл")
+                }
             }
             else -> {
                 if (state is ImageDownloads.State.Failed) Text(state.message, color = Pane.Danger)
@@ -465,14 +520,14 @@ private fun DownloadProgress(progress: Float) {
 }
 
 @Composable
-private fun DeviceCheck() {
+private fun DeviceCheck(machine: WindowsVm) {
     val ctx = LocalContext.current
     val available = remember(ctx) { StatFs(ctx.filesDir.path).availableBytes }
     val totalMemory = remember(ctx) {
         val manager = ctx.getSystemService(ActivityManager::class.java)
         ActivityManager.MemoryInfo().also(manager::getMemoryInfo).totalMem
     }
-    val memory = WindowsVm.settings(ctx).ramMb
+    val memory = machine.settings(ctx).ramMb
     HorizontalDivider(color = Line)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         ResourceRow("Память устройства", "%.1f ГБ".format(totalMemory / 1e9))

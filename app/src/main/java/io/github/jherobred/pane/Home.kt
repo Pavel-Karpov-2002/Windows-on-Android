@@ -7,7 +7,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.RadioButton
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.semantics.Role
+import kotlinx.coroutines.launch
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
@@ -39,18 +46,23 @@ import androidx.compose.ui.unit.sp
 
 
 @Composable
-fun HomeScreen(onSetup: () -> Unit, onOpen: () -> Unit) {
+internal fun HomeScreen(onSetup: (String, SetupAction) -> Unit, onOpen: () -> Unit) {
     val context = LocalContext.current
     val vm by VmService.state.collectAsState()
     var refresh by remember { mutableIntStateOf(0) }
     var settingsOpen by remember { mutableStateOf(false) }
-    val created = remember(refresh, vm) { WindowsVm.isCreated(context) }
-    val installed = remember(refresh, vm) { WindowsVm.isInstalled(context) }
-    val settings = remember(refresh) { WindowsVm.settings(context) }
-    val free = remember(refresh, vm) { StatFs(context.filesDir.path).availableBytes / 1e9 }
     val running = vm is VmState.Running || vm is VmState.Starting
+    val machines = remember(refresh, vm) { WindowsVm.store(context).ids().map { WindowsVm(it) } }
+    val machine = remember(refresh, vm) {
+        VmService.active?.takeIf { running } ?: WindowsVm.selected(context)
+    }
+    val created = machine.isCreated(context)
+    val installed = machine.isInstalled(context)
+    val settings = remember(machine) { machine.settings(context) }
+    val free = remember(refresh, vm) { StatFs(context.filesDir.path).availableBytes / 1e9 }
+    val failed = vm is VmState.Failed && VmService.active?.id == machine.id
     val status = when {
-        vm is VmState.Failed -> "Ошибка запуска"
+        failed -> "Ошибка запуска"
         vm is VmState.Starting -> "Запускается"
         vm is VmState.Running && !installed -> "Идёт установка"
         vm is VmState.Running -> "Работает"
@@ -73,17 +85,44 @@ fun HomeScreen(onSetup: () -> Unit, onOpen: () -> Unit) {
         ) {
             Text("Windows на Android", Modifier.semantics { heading() }, fontSize = 29.sp,
                 lineHeight = 34.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.SemiBold)
+            if (created) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Мои машины · ${machines.size}", Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    OutlinedButton(enabled = !running, shape = ActionShape,
+                        onClick = { onSetup(VmStore.newId(), SetupAction.CREATE) }) {
+                        Text("+ Создать")
+                    }
+                }
+                Column(Modifier.fillMaxWidth().selectableGroup().clip(ActionShape).background(Surface)) {
+                    machines.forEachIndexed { index, item ->
+                        val selected = item.id == machine.id
+                        if (index > 0) HorizontalDivider(color = Line)
+                        Row(
+                            Modifier.fillMaxWidth().background(if (selected) Selected else Surface)
+                                .selectable(selected, enabled = !running, role = Role.RadioButton) {
+                                    item.select(context)
+                                    refresh++
+                                }.heightIn(min = 60.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            RadioButton(selected = selected, onClick = null)
+                            Column(Modifier.weight(1f)) {
+                                Text(item.name(context), fontWeight = FontWeight.Medium)
+                                Text(if (selected) status else if (item.isInstalled(context)) "Готова к запуску" else "Установка начата",
+                                    color = if (selected) Pane.Accent else Secondary, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+                if (running) Text("Завершите работу Windows, чтобы выбрать или создать другую машину.", color = Secondary, fontSize = 14.sp)
+            }
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Surface)) {
-                DesktopBanner()
+                DesktopBanner(machine.name(context))
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Text(status, fontWeight = FontWeight.Medium, color = when {
-                        vm is VmState.Failed -> Pane.Danger
-                        installed || running -> Pane.Mint
-                        else -> Pane.Accent
-                    })
+                    if (!created) Text(status, fontWeight = FontWeight.Medium, color = Pane.Accent)
                     if (!created) Text("Скачайте Windows с сайта Microsoft или подключите диск с уже установленной системой.",
                         color = Secondary, fontSize = 15.sp, lineHeight = 21.sp)
-                    if (vm is VmState.Failed) {
+                    if (failed) {
                         Text((vm as VmState.Failed).log.lineSequence().take(3).joinToString("\n"),
                             color = Pane.Danger, fontSize = 14.sp)
                     }
@@ -94,10 +133,10 @@ fun HomeScreen(onSetup: () -> Unit, onOpen: () -> Unit) {
                             when {
                                 running -> onOpen()
                                 created -> {
-                                    VmService.start(context)
+                                    VmService.start(context, machine)
                                     onOpen()
                                 }
-                                else -> onSetup()
+                                else -> onSetup(machine.id, SetupAction.CREATE)
                             }
                         },
                     ) {
@@ -107,9 +146,9 @@ fun HomeScreen(onSetup: () -> Unit, onOpen: () -> Unit) {
                     }
                 }
             }
-            if (created && !running && WindowsVm.isDiskFresh(context)) {
+            if (created && !running && machine.isDiskFresh(context)) {
                 OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape,
-                    onClick = onSetup) { Text("Заменить установочный ISO") }
+                    onClick = { onSetup(machine.id, SetupAction.REPLACE_ISO) }) { Text("Заменить установочный ISO") }
             }
             Text("Ресурсы", fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -117,31 +156,44 @@ fun HomeScreen(onSetup: () -> Unit, onOpen: () -> Unit) {
                 HorizontalDivider(color = Line)
                 ResourceRow("Ядра процессора", settings.cpus.toString())
                 HorizontalDivider(color = Line)
+                if (created) {
+                    val bytes = remember(machine) { java.io.File(machine.dir(context), "disk.qcow2").length() }
+                    ResourceRow("Размер файла диска", "%.1f ГБ".format(bytes / 1e9))
+                    HorizontalDivider(color = Line)
+                }
                 ResourceRow("Свободно на устройстве", "%.1f ГБ".format(free))
             }
             OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape,
                 onClick = { settingsOpen = true }) { Text("Настройки виртуальной машины") }
         }
-        SettingsPanel(settingsOpen, running = running, onClose = { settingsOpen = false; refresh++ })
+        SettingsPanel(machine, settingsOpen, running = running,
+            onRecreate = {
+                settingsOpen = false
+                onSetup(machine.id, SetupAction.RECREATE)
+            },
+            onClose = { settingsOpen = false; refresh++ })
     }
 }
 
 
 @Composable
-private fun SettingsPanel(open: Boolean, running: Boolean, onClose: () -> Unit) {
+private fun SettingsPanel(machine: WindowsVm, open: Boolean, running: Boolean, onRecreate: () -> Unit, onClose: () -> Unit) {
     val ctx = LocalContext.current
     if (!open) return
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    val scope = rememberCoroutineScope()
+    var deleting by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    Dialog(onDismissRequest = { if (!deleting) onClose() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
             Modifier.safeDrawingPadding().padding(16.dp).widthIn(max = 440.dp).fillMaxWidth()
                 .clip(RoundedCornerShape(22.dp)).background(Surface)
                 .verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            var s by remember { mutableStateOf(WindowsVm.settings(ctx)) }
+            var s by remember { mutableStateOf(machine.settings(ctx)) }
             var confirmDelete by remember { mutableStateOf(false) }
-            val device = remember { WindowsVm.hardware(ctx) }
-            Text("Настройки Windows 11", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+            val device = remember { machine.hardware(ctx) }
+            Text(machine.name(ctx), fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             Text(if (running) "Для изменения настроек завершите работу Windows." else "Настройки применятся при следующем запуске.",
                 color = Secondary, fontSize = 14.sp)
             Stepper("Память Windows", memoryLabel(s.ramMb),
@@ -160,19 +212,42 @@ private fun SettingsPanel(open: Boolean, running: Boolean, onClose: () -> Unit) 
                 canIncrease = !running && s.cpus < device.cores,
                 onMinus = { s = s.copy(cpus = s.cpus - 1) },
                 onPlus = { s = s.copy(cpus = s.cpus + 1) })
-            Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape, onClick = {
-                if (!running) WindowsVm.save(ctx, s)
+            Button(enabled = !deleting, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape, onClick = {
+                if (!running) machine.save(ctx, s)
                 onClose()
             }) { Text("Готово") }
-            if (WindowsVm.isCreated(ctx) && !running) {
-                TextButton(modifier = Modifier.fillMaxWidth(), onClick = {
-                    if (confirmDelete) {
-                        WindowsVm.delete(ctx)
-                        onClose()
-                    } else confirmDelete = true
-                }) {
-                    Text(if (confirmDelete) "Подтвердить удаление" else "Удалить Windows", color = Pane.Danger)
+            if (machine.isCreated(ctx) && !running) {
+                HorizontalDivider(color = Line)
+                OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape,
+                    enabled = !deleting, onClick = {
+                        machine.save(ctx, s)
+                        onRecreate()
+                    }) { Text("Пересоздать машину") }
+                TextButton(modifier = Modifier.fillMaxWidth(), enabled = !deleting, onClick = { confirmDelete = true }) {
+                    Text(if (deleting) "Удаление…" else "Удалить машину", color = Pane.Danger)
                 }
+                failure?.let { Text(it, color = Pane.Danger) }
+                if (confirmDelete) AlertDialog(
+                    onDismissRequest = { confirmDelete = false },
+                    title = { Text("Удалить «${machine.name(ctx)}»?") },
+                    text = { Text("Диск и все файлы этой машины будут удалены без возможности восстановления.") },
+                    dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Отмена") } },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmDelete = false
+                            deleting = true
+                            scope.launch {
+                                try {
+                                    machine.delete(ctx)
+                                    onClose()
+                                } catch (e: Exception) {
+                                    failure = e.localizedMessage ?: "Не удалось удалить машину."
+                                    deleting = false
+                                }
+                            }
+                        }) { Text("Удалить", color = Pane.Danger) }
+                    },
+                )
             }
         }
     }
@@ -208,7 +283,7 @@ internal fun ResourceRow(label: String, value: String, valueColor: Color = Pane.
 }
 
 @Composable
-private fun DesktopBanner() {
+private fun DesktopBanner(name: String) {
     Box(Modifier.fillMaxWidth().heightIn(min = 144.dp).background(Color(0xFF102E64)), contentAlignment = Alignment.CenterStart) {
         Canvas(Modifier.matchParentSize()) {
             val w = size.width
@@ -230,7 +305,7 @@ private fun DesktopBanner() {
                 startX = w * .05f, endX = w * .88f))
         }
         Column(Modifier.padding(20.dp)) {
-            Text("Windows 11", color = Color.White, fontSize = 29.sp, lineHeight = 35.sp, fontWeight = FontWeight.SemiBold)
+            Text(name, color = Color.White, fontSize = 29.sp, lineHeight = 35.sp, fontWeight = FontWeight.SemiBold)
             Text("ARM64", color = Color.White, fontSize = 15.sp)
         }
     }

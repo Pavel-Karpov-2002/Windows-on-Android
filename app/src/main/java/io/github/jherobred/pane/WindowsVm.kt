@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.system.Os
 import android.system.OsConstants
+import androidx.core.content.edit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -16,8 +17,26 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 /** One Windows 11 ARM64 machine: its files, its QEMU command line and its unattended setup. */
-object WindowsVm {
-    private val preparation = Mutex()
+class WindowsVm(val id: String) {
+    init { VmStore.validate(id) }
+
+    companion object {
+        internal val preparation = Mutex()
+        internal fun store(ctx: Context) = VmStore(File(ctx.filesDir, "vms"))
+
+        fun selected(ctx: Context): WindowsVm {
+            val ids = store(ctx).ids()
+            val saved = ctx.getSharedPreferences("library", Context.MODE_PRIVATE).getString("selected", null)
+            return WindowsVm(ids.firstOrNull { it == saved } ?: ids.firstOrNull() ?: VmStore.LEGACY)
+        }
+    }
+
+    fun select(ctx: Context) {
+        ctx.getSharedPreferences("library", Context.MODE_PRIVATE).edit { putString("selected", id) }
+    }
+
+    fun name(ctx: Context) = store(ctx).name(id)
+
     enum class Edition(val label: String, val key: String) {
         // Microsoft's generic install keys. They pick the edition; they don't activate Windows.
         HOME("Home", "YTMG3-N6DKC-DKB77-7M9GH-8HVX7"),
@@ -26,22 +45,24 @@ object WindowsVm {
 
     data class Settings(val ramMb: Int, val cpus: Int)
 
-    fun dir(ctx: Context) = File(ctx.filesDir, "vms/windows11")
-    private fun prefs(ctx: Context) = ctx.getSharedPreferences("windows11", Context.MODE_PRIVATE)
+    fun dir(ctx: Context) = store(ctx).dir(id)
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences(id, Context.MODE_PRIVATE)
 
     fun isCreated(ctx: Context) = File(dir(ctx), "disk.qcow2").exists()
 
     private fun isImported(ctx: Context) = File(dir(ctx), "preinstalled").exists()
-    fun isInstalled(ctx: Context) = isImported(ctx) || prefs(ctx).getBoolean("installed", false)
-    fun markInstalled(ctx: Context) = prefs(ctx).edit().putBoolean("installed", true).apply()
+    // Only the original directory used a preference. Recreating it must reset the flag too.
+    private fun legacy(ctx: Context) = id == VmStore.LEGACY && !File(dir(ctx), "name").exists()
+    fun isInstalled(ctx: Context) = isImported(ctx) || File(dir(ctx), "installed").exists() ||
+        (legacy(ctx) && prefs(ctx).getBoolean("installed", false))
+    fun markInstalled(ctx: Context) = File(dir(ctx), "installed").createNewFile()
 
-    private fun iso(ctx: Context): File? {
-        if (isInstalled(ctx)) return null
+    fun installer(ctx: Context): File? {
         val directory = dir(ctx)
         val local = File(directory, "installer.iso")
         if (local.isFile) return local
         val marker = File(directory, "installer.path")
-        val external = if (marker.isFile) marker.readText() else prefs(ctx).getString("iso", null)
+        val external = if (marker.isFile) marker.readText() else if (legacy(ctx)) prefs(ctx).getString("iso", null) else null
         return external?.let(::File)?.takeIf(File::isFile)
     }
 
@@ -76,7 +97,10 @@ object WindowsVm {
 
     fun save(ctx: Context, s: Settings) {
         val normalized = hardware(ctx).normalize(s)
-        prefs(ctx).edit().putInt("ram", normalized.ramMb).putInt("cpus", normalized.cpus).apply()
+        prefs(ctx).edit {
+            putInt("ram", normalized.ramMb)
+            putInt("cpus", normalized.cpus)
+        }
     }
 
     /** True while the disk is still empty, which is when the installer's "Press any key" prompt shows. */
@@ -91,12 +115,14 @@ object WindowsVm {
     suspend fun create(
         ctx: Context,
         source: Uri,
+        title: String,
+        recreate: Boolean,
         imageName: String,
         edition: Edition,
         user: String,
         password: String,
         onProgress: (Float) -> Unit,
-    ) = prepare(ctx) { stage ->
+    ) = prepare(ctx, title, recreate) { stage ->
         val iso = if (source.scheme == "file") {
             File(requireNotNull(source.path))
         } else {
@@ -107,11 +133,25 @@ object WindowsVm {
         File(setup, "autounattend.xml").writeText(unattend(edition, user, password, language(imageName)))
         Engine.run(Engine.proot(ctx, listOf("qemu-img", "create", "-f", "qcow2", File(stage, "disk.qcow2").path, "128G"), listOf(stage.path)))
         prepareSetupDisc(ctx, stage)
-        if (source.scheme == "file") File(stage, "installer.path").writeText(iso.canonicalPath)
+        File(stage, "installer.name").writeText(imageName)
+        if (source.scheme == "file") {
+            if (iso == File(dir(ctx), "installer.iso")) {
+                // Keep the private ISO when the old directory is replaced, without a second 7 GB copy.
+                val target = File(stage, "installer.iso")
+                try {
+                    Files.createLink(target.toPath(), iso.toPath())
+                } catch (_: java.io.IOException) {
+                    VmMedia.copy(ctx, source, target, onProgress)
+                }
+            } else {
+                File(stage, "installer.path").writeText(iso.canonicalPath)
+            }
+        }
     }
 
-    suspend fun replaceInstaller(ctx: Context, source: Uri, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
+    suspend fun replaceInstaller(ctx: Context, source: Uri, imageName: String, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
         preparation.withLock {
+            check(!VmService.busy())
             check(isCreated(ctx) && isDiskFresh(ctx)) { "Установка уже началась. Диск сохранён." }
             val directory = dir(ctx)
             val temp = File(directory, "installer.part")
@@ -121,42 +161,37 @@ object WindowsVm {
                 currentCoroutineContext().ensureActive()
                 Files.move(temp.toPath(), File(directory, "installer.iso").toPath(),
                     StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                Unit
+                File(directory, "installer.path").delete()
+                File(directory, "installer.name").writeText(imageName)
+                ImageDownloads.releaseUnused(ctx)
             } finally {
                 temp.delete()
             }
         }
     }
 
-    suspend fun importDisk(ctx: Context, source: Uri, onProgress: (Float) -> Unit) = prepare(ctx) { stage ->
-        val disk = File(stage, "disk.qcow2")
-        VmMedia.copy(ctx, source, disk, onProgress)
-        VmMedia.qcow2(disk)
-        Engine.run(Engine.proot(ctx, listOf("qemu-img", "info", "-f", "qcow2", disk.path), listOf(stage.path)))
-        File(stage, "preinstalled").writeText("qcow2")
-    }
+    suspend fun importDisk(ctx: Context, source: Uri, title: String, recreate: Boolean, onProgress: (Float) -> Unit) =
+        prepare(ctx, title, recreate) { stage ->
+            val disk = File(stage, "disk.qcow2")
+            VmMedia.copy(ctx, source, disk, onProgress)
+            VmMedia.qcow2(disk)
+            Engine.run(Engine.proot(ctx, listOf("qemu-img", "info", "-f", "qcow2", disk.path), listOf(stage.path)))
+            File(stage, "preinstalled").writeText("qcow2")
+        }
 
-    private suspend fun prepare(ctx: Context, build: suspend (File) -> Unit) = withContext(Dispatchers.IO) {
-        preparation.withLock {
-            check(Engine.isReady(ctx)) { "Сначала установите QEMU." }
-            check(!isCreated(ctx)) { "Виртуальная машина уже существует." }
-            val dest = dir(ctx)
-            val stage = File(dest.parentFile, "preparing-windows11")
-            Engine.deleteTree(stage)
-            check(stage.mkdirs()) { "Не удалось создать временную папку." }
-            try {
-                File(Engine.root(ctx), "usr/share/qemu/edk2-arm-vars.fd").copyTo(File(stage, "vars.fd"))
-                build(stage)
-                currentCoroutineContext().ensureActive()
-                Engine.deleteTree(dest)
-                check(dest.parentFile?.isDirectory == true)
-                Files.move(stage.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                Unit
-            } finally {
-                Engine.deleteTree(stage)
+    private suspend fun prepare(ctx: Context, title: String, recreate: Boolean, build: suspend (File) -> Unit) =
+        withContext(Dispatchers.IO) {
+            preparation.withLock {
+                check(!VmService.busy()) { "Сначала остановите запущенную машину." }
+                check(Engine.isReady(ctx)) { "Сначала установите QEMU." }
+                store(ctx).prepare(id, title, recreate) { stage ->
+                    File(Engine.root(ctx), "usr/share/qemu/edk2-arm-vars.fd").copyTo(File(stage, "vars.fd"))
+                    build(stage)
+                }
+                select(ctx)
+                ImageDownloads.releaseUnused(ctx)
             }
         }
-    }
 
     /**
      * Builds the setup disc: autounattend.xml plus drivers, which Windows installs at first sign-in.
@@ -177,9 +212,13 @@ object WindowsVm {
         Engine.run(Engine.proot(ctx, listOf("xorriso", "-as", "mkisofs", "-quiet", "-J", "-R", "-V", "PANE_SETUP", "-o", "${d.path}/setup.iso", setup.path), listOf(d.path)))
     }
 
-    fun delete(ctx: Context) {
-        Engine.deleteTree(dir(ctx))
-        prefs(ctx).edit().clear().apply()
+    suspend fun delete(ctx: Context) = withContext(Dispatchers.IO) {
+        preparation.withLock {
+            check(!VmService.busy()) { "Сначала остановите запущенную машину." }
+            store(ctx).delete(id)
+            prefs(ctx).edit { clear() }
+            ImageDownloads.releaseUnused(ctx)
+        }
     }
 
     /** Folders QEMU sees at their real paths: the machine's own files and shared storage, for the ISO. */
@@ -189,7 +228,7 @@ object WindowsVm {
         val s = settings(ctx)
         val d = dir(ctx).path
         val fresh = isDiskFresh(ctx)
-        val installer = iso(ctx)
+        val installer = if (isInstalled(ctx)) null else installer(ctx)
         if (fresh) {
             VmMedia.iso(checkNotNull(installer) { "Установочный ISO недоступен. Выберите другой ISO в главном меню." })
         }
