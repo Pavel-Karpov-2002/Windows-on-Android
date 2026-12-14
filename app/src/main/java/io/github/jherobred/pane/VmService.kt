@@ -139,7 +139,7 @@ class VmService : Service() {
                     // Keep pressing Enter for the first 5 minutes (slow phones reach it late), only while the
                     // disk is empty.
                     if (fresh) repeat(200) {
-                        if (process !== p) return@thread
+                        if (process !== p || !WindowsVm.isDiskFresh(this)) return@thread
                         runCatching { qmp(this, "send-key", """{"keys":[{"type":"qcode","data":"ret"}]}""") }
                         Thread.sleep(1500)
                     }

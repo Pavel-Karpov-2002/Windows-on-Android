@@ -1,42 +1,33 @@
 package io.github.jherobred.pane
 
 import android.app.ActivityManager
-import android.os.Build
 import android.os.StatFs
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -46,197 +37,130 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
-import java.text.DateFormat
-import java.util.Calendar
-import java.util.Date
 
-private val Ease = CubicBezierEasing(0.2f, 0.8f, 0.2f, 1f)
-
-/** Fades and lifts children in one after another. */
-@Composable
-private fun Stagger(index: Int, content: @Composable () -> Unit) {
-    var shown by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { shown = true }
-    AnimatedVisibility(
-        shown,
-        enter = fadeIn(tween(700, 90 * index, Ease)) + slideInVertically(tween(700, 90 * index, Ease)) { it / 4 },
-    ) { content() }
-}
 
 @Composable
 fun HomeScreen(onSetup: () -> Unit, onOpen: () -> Unit) {
-    val ctx = LocalContext.current
+    val context = LocalContext.current
     val vm by VmService.state.collectAsState()
     var refresh by remember { mutableIntStateOf(0) }
-    val created = remember(refresh, vm) { WindowsVm.isCreated(ctx) }
-    val installed = remember(refresh, vm) { WindowsVm.isInstalled(ctx) }
     var settingsOpen by remember { mutableStateOf(false) }
-    val now by produceState(Date()) { while (true) { value = Date(); delay(10_000) } }
+    val created = remember(refresh, vm) { WindowsVm.isCreated(context) }
+    val installed = remember(refresh, vm) { WindowsVm.isInstalled(context) }
+    val settings = remember(refresh) { WindowsVm.settings(context) }
+    val free = remember(refresh, vm) { StatFs(context.filesDir.path).availableBytes / 1e9 }
+    val running = vm is VmState.Running || vm is VmState.Starting
+    val status = when {
+        vm is VmState.Failed -> "Ошибка запуска"
+        vm is VmState.Starting -> "Запускается"
+        vm is VmState.Running && !installed -> "Идёт установка"
+        vm is VmState.Running -> "Работает"
+        installed -> "Готова к запуску"
+        created -> "Установка начата"
+        else -> "Ожидает установки"
+    }
+    val action = when {
+        running -> "Открыть Windows"
+        installed -> "Запустить Windows"
+        created -> "Продолжить установку"
+        else -> "Добавить Windows"
+    }
 
-    Screen {
+    Box(Modifier.fillMaxSize().background(Workspace), contentAlignment = Alignment.TopCenter) {
         Column(
-            Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(horizontal = 28.dp, vertical = 20.dp),
+            Modifier.widthIn(max = 630.dp).fillMaxSize().safeDrawingPadding()
+                .verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 25.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            Stagger(0) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    ElevenTileMini()
-                    Text("  Pane", color = Pane.Ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.weight(1f))
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(DateFormat.getTimeInstance(DateFormat.SHORT).format(now), color = Pane.Ink, fontSize = 18.sp, fontWeight = FontWeight.Medium)
-                        Text(DateFormat.getDateInstance(DateFormat.MEDIUM).format(now), color = Pane.Faint, fontSize = 13.sp)
+            Text("Windows на Android", Modifier.semantics { heading() }, fontSize = 29.sp,
+                lineHeight = 34.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.SemiBold)
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Surface)) {
+                DesktopBanner()
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text(status, fontWeight = FontWeight.Medium, color = when {
+                        vm is VmState.Failed -> Pane.Danger
+                        installed || running -> Pane.Mint
+                        else -> Pane.Accent
+                    })
+                    if (!created) Text("Скачайте Windows с сайта Microsoft или подключите диск с уже установленной системой.",
+                        color = Secondary, fontSize = 15.sp, lineHeight = 21.sp)
+                    if (vm is VmState.Failed) {
+                        Text((vm as VmState.Failed).log.lineSequence().take(3).joinToString("\n"),
+                            color = Pane.Danger, fontSize = 14.sp)
+                    }
+                    Button(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                        shape = ActionShape,
+                        onClick = {
+                            when {
+                                running -> onOpen()
+                                created -> {
+                                    VmService.start(context)
+                                    onOpen()
+                                }
+                                else -> onSetup()
+                            }
+                        },
+                    ) {
+                        Icon(if (created) Glyphs.Play else Glyphs.Download, null, Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text(action, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
-            Spacer(Modifier.height(48.dp))
-            Stagger(1) {
-                val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-                Column {
-                    Text(
-                        when (hour) { in 5..11 -> "Good morning"; in 12..17 -> "Good afternoon"; else -> "Good evening" },
-                        color = Pane.Ink, fontSize = 46.sp, fontWeight = FontWeight.Light, lineHeight = 52.sp,
-                    )
-                    Text("Choose a system to start.", color = Pane.Dim, fontSize = 17.sp)
-                }
+            Text("Ресурсы", fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                ResourceRow("Память Windows", "%.1f ГиБ".format(settings.ramMb / 1024.0))
+                HorizontalDivider(color = Line)
+                ResourceRow("Ядра процессора", settings.cpus.toString())
+                HorizontalDivider(color = Line)
+                ResourceRow("Свободно на устройстве", "%.1f ГБ".format(free))
             }
-            Spacer(Modifier.height(32.dp))
-            Stagger(2) {
-                OsCard(
-                    vm = vm, created = created, installed = installed,
-                    onPrimary = {
-                        when {
-                            vm is VmState.Running || vm is VmState.Starting -> onOpen()
-                            created -> { VmService.start(ctx); onOpen() }
-                            else -> onSetup()
-                        }
-                    },
-                    onMore = { settingsOpen = true },
-                )
-            }
-            Spacer(Modifier.height(20.dp))
-            Stagger(3) { DeviceStrip() }
+            OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape,
+                onClick = { settingsOpen = true }) { Text("Настройки виртуальной машины") }
         }
-
-        SettingsPanel(settingsOpen, running = vm is VmState.Running || vm is VmState.Starting, onClose = { settingsOpen = false; refresh++ })
+        SettingsPanel(settingsOpen, running = running, onClose = { settingsOpen = false; refresh++ })
     }
 }
 
-@Composable
-private fun ElevenTileMini() = ElevenTile(30.dp)
-
-@Composable
-private fun OsCard(vm: VmState, created: Boolean, installed: Boolean, onPrimary: () -> Unit, onMore: () -> Unit) {
-    val running = vm is VmState.Running || vm is VmState.Starting
-    val (status, color) = when {
-        vm is VmState.Starting -> "Starting" to Pane.Amber
-        vm is VmState.Running && !installed -> "Installing" to Pane.Amber
-        vm is VmState.Running -> "Running" to Pane.Mint
-        installed -> "Ready" to Pane.Accent
-        created -> "Setup not finished" to Pane.Amber
-        else -> "Not set up" to Pane.Faint
-    }
-    val action = when {
-        running -> "Open"
-        installed -> "Start"
-        created -> "Continue setup"
-        else -> "Set up"
-    }
-    Column(
-        Modifier.widthIn(max = 620.dp).fillMaxWidth().pressable(onClick = onPrimary).glass(RoundedCornerShape(32.dp)).padding(24.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            ElevenTile(84.dp)
-            Column(Modifier.weight(1f).padding(horizontal = 20.dp)) {
-                Text("Windows 11", color = Pane.Ink, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
-                Text("Genuine Arm64 image from Microsoft", color = Pane.Dim, fontSize = 14.sp)
-                Spacer(Modifier.height(10.dp))
-                Pill(status, color, pulse = running)
-            }
-            IconChip(Glyphs.More, onClick = onMore)
-        }
-        Spacer(Modifier.height(22.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            PrimaryButton(action, icon = if (running) Glyphs.Open else Glyphs.Play, onClick = onPrimary)
-            Spacer(Modifier.size(16.dp))
-            Text(
-                if (installed || running) "Runs fully on this device. No PC, no cloud."
-                else "One-time setup. Installing takes 1 to 3 hours.",
-                color = Pane.Faint, fontSize = 13.sp, modifier = Modifier.weight(1f),
-            )
-        }
-        if (vm is VmState.Failed) {
-            Spacer(Modifier.height(16.dp))
-            Text(vm.log.lineSequence().take(3).joinToString("\n"), color = Pane.Danger, fontSize = 13.sp)
-        }
-    }
-}
-
-@Composable
-private fun DeviceStrip() {
-    val ctx = LocalContext.current
-    val info = remember {
-        val am = ctx.getSystemService(ActivityManager::class.java)
-        val total = ActivityManager.MemoryInfo().also(am::getMemoryInfo).totalMem / 1e9
-        val soc = if (Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != Build.UNKNOWN) "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}" else Build.HARDWARE
-        val free = StatFs(ctx.filesDir.path).availableBytes / 1e9
-        val s = WindowsVm.settings(ctx)
-        listOf(
-            soc.uppercase(),
-            "%.0f GB RAM".format(total),
-            "Windows gets ${s.ramMb / 1024} GB · ${s.cpus} cores",
-            "%.0f GB free".format(free),
-        )
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.widthIn(max = 620.dp)) {
-        info.forEach {
-            Text(it, color = Pane.Dim, fontSize = 12.sp, modifier = Modifier.glass(RoundedCornerShape(14.dp)).padding(horizontal = 12.dp, vertical = 8.dp))
-        }
-    }
-}
 
 @Composable
 private fun SettingsPanel(open: Boolean, running: Boolean, onClose: () -> Unit) {
     val ctx = LocalContext.current
-    AnimatedVisibility(open, enter = fadeIn(tween(250)), exit = fadeOut(tween(200))) {
-        Box(
-            Modifier.fillMaxSize().background(Color(0x99000000))
-                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = onClose),
-            contentAlignment = Alignment.Center,
+    if (!open) return
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier.safeDrawingPadding().padding(16.dp).widthIn(max = 440.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp)).background(Surface)
+                .verticalScroll(rememberScrollState()).padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             var s by remember { mutableStateOf(WindowsVm.settings(ctx)) }
             var confirmDelete by remember { mutableStateOf(false) }
             val maxRam = (ctx.getSystemService(ActivityManager::class.java).let { am ->
                 ActivityManager.MemoryInfo().also(am::getMemoryInfo).totalMem shr 20
             } * 3 / 4).toInt()
-            AnimatedVisibility(open, enter = scaleIn(tween(350, easing = Ease), 0.92f) + fadeIn(), exit = scaleOut(targetScale = 0.95f) + fadeOut()) {
-                Column(
-                    Modifier.padding(24.dp).widthIn(max = 460.dp).glass(RoundedCornerShape(30.dp), strong = true)
-                        .clickable(remember { MutableInteractionSource() }, indication = null) {}.padding(26.dp),
-                ) {
-                    Text("Windows 11 settings", color = Pane.Ink, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                    Text(if (running) "Shut Windows down to change these." else "Applies the next time Windows starts.", color = Pane.Faint, fontSize = 13.sp)
-                    Spacer(Modifier.height(20.dp))
-                    Stepper("Memory", "${s.ramMb / 1024.0} GB".replace(".0 ", " "), enabled = !running,
-                        onMinus = { s = s.copy(ramMb = (s.ramMb - 512).coerceAtLeast(2048)) },
-                        onPlus = { s = s.copy(ramMb = (s.ramMb + 512).coerceAtMost(maxRam)) })
-                    Spacer(Modifier.height(12.dp))
-                    Stepper("Processor cores", "${s.cpus}", enabled = !running,
-                        onMinus = { s = s.copy(cpus = (s.cpus - 1).coerceAtLeast(1)) },
-                        onPlus = { s = s.copy(cpus = (s.cpus + 1).coerceAtMost(Runtime.getRuntime().availableProcessors())) })
-                    Spacer(Modifier.height(24.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (WindowsVm.isCreated(ctx) && !running) {
-                            GhostButton(if (confirmDelete) "Tap again to erase" else "Erase Windows", icon = Glyphs.Trash, color = Pane.Danger) {
-                                if (confirmDelete) { WindowsVm.delete(ctx); onClose() } else confirmDelete = true
-                            }
-                        }
-                        Spacer(Modifier.weight(1f))
-                        PrimaryButton("Done", enabled = true) {
-                            if (!running) WindowsVm.save(ctx, s)
-                            onClose()
-                        }
-                    }
+            Text("Настройки Windows 11", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+            Text(if (running) "Для изменения настроек завершите работу Windows." else "Настройки применятся при следующем запуске.",
+                color = Secondary, fontSize = 14.sp)
+            Stepper("Память", "${s.ramMb / 1024.0} ГиБ".replace(".0 ", " "), enabled = !running,
+                onMinus = { s = s.copy(ramMb = (s.ramMb - 512).coerceAtLeast(2048)) },
+                onPlus = { s = s.copy(ramMb = (s.ramMb + 512).coerceAtMost(maxRam)) })
+            Stepper("Ядра процессора", "${s.cpus}", enabled = !running,
+                onMinus = { s = s.copy(cpus = (s.cpus - 1).coerceAtLeast(1)) },
+                onPlus = { s = s.copy(cpus = (s.cpus + 1).coerceAtMost(Runtime.getRuntime().availableProcessors())) })
+            Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape, onClick = {
+                if (!running) WindowsVm.save(ctx, s)
+                onClose()
+            }) { Text("Готово") }
+            if (WindowsVm.isCreated(ctx) && !running) {
+                TextButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                    if (confirmDelete) {
+                        WindowsVm.delete(ctx)
+                        onClose()
+                    } else confirmDelete = true
+                }) {
+                    Text(if (confirmDelete) "Подтвердить удаление" else "Удалить Windows", color = Pane.Danger)
                 }
             }
         }
@@ -245,10 +169,55 @@ private fun SettingsPanel(open: Boolean, running: Boolean, onClose: () -> Unit) 
 
 @Composable
 private fun Stepper(label: String, value: String, enabled: Boolean, onMinus: () -> Unit, onPlus: () -> Unit) {
-    Row(Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(horizontal = 18.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = Pane.Dim, fontSize = 15.sp, modifier = Modifier.weight(1f))
-        Text("–", color = if (enabled) Pane.Ink else Pane.Faint, fontSize = 22.sp, modifier = Modifier.pressable(enabled, onMinus).padding(horizontal = 14.dp))
-        Text(value, color = Pane.Ink, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-        Text("+", color = if (enabled) Pane.Ink else Pane.Faint, fontSize = 22.sp, modifier = Modifier.pressable(enabled, onPlus).padding(horizontal = 14.dp))
+    Column {
+        Text(label, color = Secondary)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = onMinus, enabled = enabled, shape = ActionShape, contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Уменьшить значение поля «$label»" }) {
+                Text("−", fontSize = 22.sp)
+            }
+            Text(value, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+            OutlinedButton(onClick = onPlus, enabled = enabled, shape = ActionShape, contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Увеличить значение поля «$label»" }) {
+                Text("+", fontSize = 22.sp)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ResourceRow(label: String, value: String, valueColor: Color = Pane.Ink) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), color = Secondary, fontSize = 15.sp)
+        Text(value, color = valueColor, fontWeight = FontWeight.Medium, fontSize = 15.sp)
+    }
+}
+
+@Composable
+private fun DesktopBanner() {
+    Box(Modifier.fillMaxWidth().heightIn(min = 144.dp).background(Color(0xFF102E64)), contentAlignment = Alignment.CenterStart) {
+        Canvas(Modifier.matchParentSize()) {
+            val w = size.width
+            val h = size.height
+            // Offset curves create the folded edge of a desktop wallpaper.
+            repeat(8) { i ->
+                val x = w * (0.25f + i * 0.075f)
+                val fold = Path().apply {
+                    moveTo(x, h)
+                    cubicTo(x + w * .32f, h * .90f, x + w * .08f, -h * .16f, x + w * .63f, -h * .15f)
+                    lineTo(w * 1.5f, h)
+                    close()
+                }
+                drawPath(fold, Brush.linearGradient(
+                    listOf(Color(0xFF82EBFF), Color(0xFF2179F2), Color(0xFF112A88)),
+                    Offset(x + w * .19f, h * .47f), Offset(x + w * .34f, h * .65f)))
+            }
+            drawRect(Brush.horizontalGradient(listOf(Color(0xFF0D2552), Color(0xEE0D2552), Color.Transparent),
+                startX = w * .05f, endX = w * .88f))
+        }
+        Column(Modifier.padding(20.dp)) {
+            Text("Windows 11", color = Color.White, fontSize = 29.sp, lineHeight = 35.sp, fontWeight = FontWeight.SemiBold)
+            Text("ARM64", color = Color.White, fontSize = 15.sp)
+        }
     }
 }

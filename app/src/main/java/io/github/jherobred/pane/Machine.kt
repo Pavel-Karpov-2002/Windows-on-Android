@@ -1,8 +1,8 @@
 package io.github.jherobred.pane
 
-import android.app.Activity
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
+import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -78,7 +78,13 @@ fun MachineScreen(onHome: () -> Unit) {
     // Also press Enter through the screen connection while the disk is empty, for the installer's "Press any
     // key to boot from CD or DVD". The service does the same over QMP; this path is the one proven on phones.
     LaunchedEffect(vm is VmState.Running) {
-        if (vm is VmState.Running && WindowsVm.isDiskFresh(ctx)) repeat(200) { delay(1500); view?.tap(Keys.ENTER) }
+        if (vm is VmState.Running && WindowsVm.isDiskFresh(ctx)) {
+            repeat(200) {
+                delay(1500)
+                if (!WindowsVm.isDiskFresh(ctx)) return@LaunchedEffect
+                view?.tap(Keys.ENTER)
+            }
+        }
     }
     LaunchedEffect(bar, keysRow, powerMenu) {
         if (bar && !keysRow && !powerMenu) { delay(6000); bar = false }
@@ -188,20 +194,24 @@ fun MachineScreen(onHome: () -> Unit) {
         if (!installed && vm is VmState.Running) {
             val since = (vm as VmState.Running).since
             val minutes by produceState(0L, since) { while (true) { value = (System.currentTimeMillis() - since) / 60_000; delay(15_000) } }
-            Row(
-                Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(16.dp)
-                    .glass(RoundedCornerShape(22.dp), strong = true).padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Column(
+                Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(12.dp)
+                    .widthIn(max = 540.dp).glass(RoundedCornerShape(20.dp), strong = true).padding(10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text("Installing Windows · $minutes min", color = Pane.Ink, fontSize = 14.sp)
-                Spacer(Modifier.width(14.dp))
-                // If the firmware ends up at its Shell> prompt, start the installer by hand. fs1: is the ISO's
-                // UDF volume, whose boot manager has no "Press any key to boot from CD or DVD" (fs0:'s does).
-                GhostButton("At Shell>? Start installer", icon = Glyphs.Disc) {
-                    view?.type("fs1:\\efi\\boot\\bootaa64.efi\n")
+                Text("Установка Windows · $minutes мин", color = Pane.Ink, fontSize = 14.sp)
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    // fs1: contains the installer boot manager without the CD/DVD confirmation prompt.
+                    GhostButton("Установка из UEFI") { view?.type("fs1:\\efi\\boot\\bootaa64.efi\n") }
+                    GhostButton("Вижу рабочий стол") {
+                        WindowsVm.markInstalled(ctx)
+                        installed = true
+                    }
                 }
-                Spacer(Modifier.width(8.dp))
-                GhostButton("I see the desktop", icon = Glyphs.Check) { WindowsVm.markInstalled(ctx); installed = true }
             }
         }
     }
@@ -234,8 +244,8 @@ private fun FailurePanel(log: String, onHome: () -> Unit) {
 /** Edge to edge, bars hidden until swiped in, screen kept on. */
 @Composable
 private fun FullScreen() {
-    val activity = LocalContext.current as Activity
-    DisposableEffect(Unit) {
+    val activity = LocalActivity.current ?: return
+    DisposableEffect(activity) {
         val w = activity.window
         val c = WindowCompat.getInsetsController(w, w.decorView)
         c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

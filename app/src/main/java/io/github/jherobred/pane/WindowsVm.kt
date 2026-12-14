@@ -2,12 +2,20 @@ package io.github.jherobred.pane
 
 import android.app.ActivityManager
 import android.content.Context
+import android.net.Uri
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /** One Windows 11 ARM64 machine: its files, its QEMU command line and its unattended setup. */
 object WindowsVm {
+    private val preparation = Mutex()
     enum class Edition(val label: String, val key: String) {
         // Microsoft's generic install keys. They pick the edition; they don't activate Windows.
         HOME("Home", "YTMG3-N6DKC-DKB77-7M9GH-8HVX7"),
@@ -20,9 +28,20 @@ object WindowsVm {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("windows11", Context.MODE_PRIVATE)
 
     fun isCreated(ctx: Context) = File(dir(ctx), "disk.qcow2").exists()
-    fun isInstalled(ctx: Context) = prefs(ctx).getBoolean("installed", false)
+
+    private fun isImported(ctx: Context) = File(dir(ctx), "preinstalled").exists()
+    fun isInstalled(ctx: Context) = isImported(ctx) || prefs(ctx).getBoolean("installed", false)
     fun markInstalled(ctx: Context) = prefs(ctx).edit().putBoolean("installed", true).apply()
-    private fun iso(ctx: Context) = prefs(ctx).getString("iso", null)?.let(::File)?.takeIf { it.exists() }
+
+    private fun iso(ctx: Context): File? {
+        if (isInstalled(ctx)) return null
+        val directory = dir(ctx)
+        val local = File(directory, "installer.iso")
+        if (local.isFile) return local
+        val marker = File(directory, "installer.path")
+        val external = if (marker.isFile) marker.readText() else prefs(ctx).getString("iso", null)
+        return external?.let(::File)?.takeIf(File::isFile)
+    }
 
     fun settings(ctx: Context): Settings {
         val am = ctx.getSystemService(ActivityManager::class.java)
@@ -40,22 +59,64 @@ object WindowsVm {
     fun save(ctx: Context, s: Settings) = prefs(ctx).edit().putInt("ram", s.ramMb).putInt("cpus", s.cpus).apply()
 
     /** True while the disk is still empty, which is when the installer's "Press any key" prompt shows. */
-    fun isDiskFresh(ctx: Context) = File(dir(ctx), "disk.qcow2").length() < 200L shl 20
+    fun isDiskFresh(ctx: Context) = !isInstalled(ctx) && File(dir(ctx), "disk.qcow2").length() < (200L shl 20)
 
     /** Fresh UEFI variables, which resets the firmware's boot list. Only safe before Windows is on the disk. */
     fun resetFirmware(ctx: Context) {
         File(Engine.root(ctx), "usr/share/qemu/edk2-arm-vars.fd").copyTo(File(dir(ctx), "vars.fd"), overwrite = true)
     }
 
-    suspend fun create(ctx: Context, iso: File, edition: Edition, user: String, password: String) = withContext(Dispatchers.IO) {
-        val dir = dir(ctx)
-        Engine.deleteTree(dir)
-        File(dir, "setup").mkdirs()
-        File(dir, "setup/autounattend.xml").writeText(unattend(edition, user, password, language(iso.name)))
-        File(Engine.root(ctx), "usr/share/qemu/edk2-arm-vars.fd").copyTo(File(dir, "vars.fd"))
-        Engine.run(Engine.proot(ctx, listOf("qemu-img", "create", "-f", "qcow2", "${dir.path}/disk.qcow2", "128G"), listOf(dir.path)))
-        prepareSetupDisc(ctx)
-        prefs(ctx).edit().putString("iso", iso.canonicalPath).putBoolean("installed", false).apply()
+
+    suspend fun create(
+        ctx: Context,
+        source: Uri,
+        imageName: String,
+        edition: Edition,
+        user: String,
+        password: String,
+        onProgress: (Float) -> Unit,
+    ) = prepare(ctx) { stage ->
+        val iso = if (source.scheme == "file") {
+            File(requireNotNull(source.path))
+        } else {
+            File(stage, "installer.iso").also { VmMedia.copy(ctx, source, it, onProgress) }
+        }
+        VmMedia.iso(iso)
+        val setup = File(stage, "setup").apply { mkdirs() }
+        File(setup, "autounattend.xml").writeText(unattend(edition, user, password, language(imageName)))
+        Engine.run(Engine.proot(ctx, listOf("qemu-img", "create", "-f", "qcow2", File(stage, "disk.qcow2").path, "128G"), listOf(stage.path)))
+        prepareSetupDisc(ctx, stage)
+        if (source.scheme == "file") File(stage, "installer.path").writeText(iso.canonicalPath)
+    }
+
+    suspend fun importDisk(ctx: Context, source: Uri, onProgress: (Float) -> Unit) = prepare(ctx) { stage ->
+        val disk = File(stage, "disk.qcow2")
+        VmMedia.copy(ctx, source, disk, onProgress)
+        VmMedia.qcow2(disk)
+        Engine.run(Engine.proot(ctx, listOf("qemu-img", "info", "-f", "qcow2", disk.path), listOf(stage.path)))
+        File(stage, "preinstalled").writeText("qcow2")
+    }
+
+    private suspend fun prepare(ctx: Context, build: suspend (File) -> Unit) = withContext(Dispatchers.IO) {
+        preparation.withLock {
+            check(Engine.isReady(ctx)) { "Сначала установите QEMU." }
+            check(!isCreated(ctx)) { "Виртуальная машина уже существует." }
+            val dest = dir(ctx)
+            val stage = File(dest.parentFile, "preparing-windows11")
+            Engine.deleteTree(stage)
+            check(stage.mkdirs()) { "Не удалось создать временную папку." }
+            try {
+                File(Engine.root(ctx), "usr/share/qemu/edk2-arm-vars.fd").copyTo(File(stage, "vars.fd"))
+                build(stage)
+                currentCoroutineContext().ensureActive()
+                Engine.deleteTree(dest)
+                check(dest.parentFile?.isDirectory == true)
+                Files.move(stage.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                Unit
+            } finally {
+                Engine.deleteTree(stage)
+            }
+        }
     }
 
     /**
@@ -63,8 +124,7 @@ object WindowsVm {
      * Also repairs discs from 0.1.0 and 0.1.1, which put the drivers in `$WinPEDriver$` without
      * netkvmp.exe: Setup tried to install them itself and stopped with 0x80070002.
      */
-    fun prepareSetupDisc(ctx: Context) {
-        val d = dir(ctx)
+    fun prepareSetupDisc(ctx: Context, d: File = dir(ctx)) {
         val setup = File(d, "setup")
         Engine.deleteTree(File(setup, "\$WinPEDriver\$"))
         Engine.deleteTree(File(setup, "Drivers"))
@@ -108,7 +168,7 @@ object WindowsVm {
             "-audiodev", "none,id=snd", "-device", "usb-audio,audiodev=snd",
             // No bootindex: with one, edk2 rebuilds its boot list from QEMU's hints, can't match the USB
             // installer disc on ARM, and drops it. The default order already tries the USB disc first.
-            "-device", "nvme,drive=disk,serial=pane0",
+            "-device", "nvme,drive=disk,serial=pane0" + if (isImported(ctx)) ",bootindex=1" else "",
             "-drive", "if=none,id=disk,format=qcow2,file=$d/disk.qcow2,cache=writeback,discard=unmap,detect-zeroes=unmap",
             "-nic", "user,model=virtio-net-pci",
             "-vnc", "unix:$d/vnc.sock,audiodev=snd",
@@ -119,7 +179,7 @@ object WindowsVm {
             val isoPath = it.path.replace(",", ",,")
             args += listOf("-device", "usb-storage,drive=install", "-drive", "if=none,id=install,format=raw,media=cdrom,readonly=on,file=$isoPath")
         }
-        if (File(d, "setup.iso").exists()) {
+        if (!isInstalled(ctx) && File(d, "setup.iso").exists()) {
             args += listOf("-device", "usb-storage,drive=setup", "-drive", "if=none,id=setup,format=raw,media=cdrom,readonly=on,file=$d/setup.iso")
         }
         return args
@@ -129,8 +189,8 @@ object WindowsVm {
     private fun language(isoName: String): String? {
         val n = isoName.lowercase()
         return listOf(
-            "englishinternational" to "en-GB", "english" to "en-US", "spanish" to "es-ES", "french" to "fr-FR",
-            "german" to "de-DE", "italian" to "it-IT", "portuguese" to "pt-BR", "japanese" to "ja-JP", "korean" to "ko-KR",
+            "englishinternational" to "en-GB", "en-gb" to "en-GB", "english" to "en-US", "en-us" to "en-US", "spanish" to "es-ES", "french" to "fr-FR",
+            "russian" to "ru-RU", "ru-ru" to "ru-RU", "german" to "de-DE", "italian" to "it-IT", "portuguese" to "pt-BR", "japanese" to "ja-JP", "korean" to "ko-KR",
         ).firstOrNull { n.contains(it.first) }?.second
     }
 

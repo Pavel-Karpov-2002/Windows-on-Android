@@ -1,6 +1,6 @@
 # Windows on Android
 
-This project builds on Pane 0.1.2 and adds a device check before Windows installation. See the [Russian setup and build guide](README-ru.md) for the preview APK.
+Pane Preview runs Windows 11 ARM64 locally on Android using QEMU. The preview adds in-app ISO downloads, automated English Pro setup, and import of preinstalled QCOW2 disks. See the [Russian setup and build guide](README-ru.md).
 
 # Pane
 

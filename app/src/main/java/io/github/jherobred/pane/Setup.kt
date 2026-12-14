@@ -1,123 +1,460 @@
 package io.github.jherobred.pane
 
-import android.Manifest
 import android.app.ActivityManager
+import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Environment
 import android.os.StatFs
+import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.Icon
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.io.File
+import kotlinx.coroutines.withContext
 
-private const val MICROSOFT_ISO = "https://www.microsoft.com/software-download/windows11arm64"
+internal val Workspace = Color(0xFF0B1422)
+internal val Surface = Color(0xFF152438)
+internal val Selected = Color(0xFF1D3C58)
+internal val Line = Color(0xFF3A5368)
+internal val Secondary = Color(0xFFB8C9DD)
+
+internal val ActionShape = RoundedCornerShape(13.dp)
+
+private enum class SetupMode(val heading: String) {
+    READY("Готовый диск"),
+    QUICK("Автоустановка Pro"),
+    CUSTOM("Установка из ISO"),
+}
 
 @Composable
 fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
-    val ctx = LocalContext.current
+    val context = LocalContext.current
+    val appContext = context.applicationContext
     val engine by Engine.state.collectAsState()
-    var step by rememberSaveable { mutableIntStateOf(if (Engine.isReady(ctx)) 1 else 0) }
-    var iso by remember { mutableStateOf<File?>(null) }
-    LaunchedEffect(engine) {
-        if (engine is Engine.State.Ready && step == 0) { delay(700); step = 1 }
+    val scope = rememberCoroutineScope()
+    var mode by rememberSaveable { mutableStateOf<SetupMode?>(null) }
+    var mediaUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var mediaName by rememberSaveable { mutableStateOf("") }
+    var edition by rememberSaveable { mutableStateOf(WindowsVm.Edition.PRO) }
+    var account by rememberSaveable { mutableStateOf("User") }
+    var password by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var progress by remember { mutableFloatStateOf(-1f) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun goBack() {
+        if (busy) return
+        error = null
+        when {
+            mediaUri != null -> mediaUri = null
+            mode != null -> mode = null
+            else -> onBack()
+        }
     }
 
-    Screen {
+    BackHandler { goBack() }
+    val scroll = rememberScrollState()
+    LaunchedEffect(mode, mediaUri) { scroll.scrollTo(0) }
+
+    Box(Modifier.fillMaxSize().background(Workspace), contentAlignment = Alignment.TopCenter) {
         Column(
-            Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(horizontal = 28.dp, vertical = 20.dp),
+            Modifier.widthIn(max = 630.dp).fillMaxSize().safeDrawingPadding()
+                .verticalScroll(scroll).padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconChip(Glyphs.Back, onClick = { if (step == 2) step = 1 else onBack() })
-                Spacer(Modifier.width(16.dp))
-                Text("Set up Windows 11", color = Pane.Ink, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+            TextButton(onClick = ::goBack, enabled = !busy) {
+                Icon(Glyphs.Back, null, Modifier.size(18.dp))
+                Text("Назад")
             }
-            Spacer(Modifier.height(28.dp))
-            DeviceCheck()
-            Spacer(Modifier.height(20.dp))
-            Steps(step)
-            Spacer(Modifier.height(28.dp))
-            AnimatedContent(
-                step,
-                transitionSpec = {
-                    val dir = if (targetState > initialState) 1 else -1
-                    (slideInHorizontally(tween(450)) { dir * it / 4 } + fadeIn(tween(450))) togetherWith
-                        (slideOutHorizontally(tween(300)) { -dir * it / 4 } + fadeOut(tween(250)))
-                },
-                label = "step",
-            ) { s ->
-                Box(Modifier.widthIn(max = 640.dp)) {
-                    when (s) {
-                        0 -> EngineStep(engine)
-                        1 -> IsoStep { iso = it; step = 2 }
-                        else -> {
-                            val f = iso
-                            if (f != null) AccountStep(f, onStarted) else LaunchedEffect(Unit) { step = 1 }
+            Text(mode?.heading ?: "Добавить Windows", Modifier.semantics { heading() },
+                fontSize = 29.sp, lineHeight = 34.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.SemiBold)
+            when {
+                mode == null -> {
+                    SectionTitle("Уже установлена")
+                    Column(Modifier.clip(RoundedCornerShape(18.dp)).background(Surface)) {
+                        SetupChoice(Glyphs.Play, "Windows 11 Pro English", "Подключите свой диск QCOW2 по ссылке или из файла.") {
+                            mode = SetupMode.READY
+                        }
+                    }
+                    SectionTitle("Новая установка")
+                    Column(Modifier.clip(RoundedCornerShape(18.dp)).background(Surface)) {
+                        SetupChoice(Glyphs.Download, "Автоустановка Pro", "Скачайте английский ISO с сайта Microsoft и задайте имя пользователя.") {
+                            edition = WindowsVm.Edition.PRO
+                            mode = SetupMode.QUICK
+                        }
+                        HorizontalDivider(Modifier.padding(start = 52.dp), color = Line)
+                        SetupChoice(Glyphs.Disc, "Выбрать выпуск и язык", "Home или Pro. Скачайте Windows 11 ARM64 или выберите свой ISO.") {
+                            edition = WindowsVm.Edition.PRO
+                            mode = SetupMode.CUSTOM
+                        }
+                    }
+                    DeviceCheck()
+                }
+                mediaUri == null -> {
+                    val current = requireNotNull(mode)
+                    ImageSourceScreen(current) { uri, name ->
+                        mediaUri = uri.toString()
+                        mediaName = name
+                    }
+                }
+                else -> {
+                    val current = requireNotNull(mode)
+                    val fromDisk = current == SetupMode.READY
+                    ImageSummary("Выбран файл", mediaName)
+                    if (!fromDisk) {
+                        if (current == SetupMode.CUSTOM) {
+                            SectionTitle("Выпуск Windows 11")
+                            Row(Modifier.fillMaxWidth().selectableGroup().clip(ActionShape).background(Surface)) {
+                                WindowsVm.Edition.entries.forEach { option ->
+                                    val selected = edition == option
+                                    Row(
+                                        Modifier.weight(1f).background(if (selected) Selected else Surface)
+                                            .selectable(selected, enabled = !busy, role = Role.RadioButton) { edition = option }
+                                            .heightIn(min = 50.dp).padding(horizontal = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center,
+                                    ) {
+                                        RadioButton(selected = selected, onClick = null, enabled = !busy)
+                                        Text(option.label, Modifier.padding(start = 6.dp))
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            account, { value -> account = value.filter { it >= ' ' && it !in "\"/\\[]:;|=,+*?<>@" }.take(20) },
+                            shape = ActionShape, label = { Text("Имя пользователя") }, enabled = !busy,
+                            singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            password, { password = it }, shape = ActionShape, label = { Text("Пароль (необязательно)") }, enabled = !busy,
+                            singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text("Установка может занять несколько часов. Для активации используйте свою лицензию Windows.", color = Secondary)
+                    } else {
+                        Text(
+                            "Образ должен содержать установленную Windows ARM64 и загрузчик UEFI. Приложение создаст рабочую копию диска.",
+                            color = Secondary,
+                        )
+                    }
+
+                    if (!Engine.isReady(context) && !busy) Text("При первом запуске приложение также скачает QEMU.", color = Secondary)
+                    error?.let { Text(it, color = Pane.Danger) }
+                    if (busy) {
+                        val working = engine as? Engine.State.Working
+                        Text(working?.step ?: "Подготовка виртуальной машины")
+                        DownloadProgress(working?.progress ?: progress)
+                    } else {
+                        Button(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = ActionShape,
+                            enabled = fromDisk || account.isNotBlank(),
+                            onClick = {
+                                val uri = Uri.parse(requireNotNull(mediaUri))
+                                busy = true
+                                progress = -1f
+                                error = null
+                                scope.launch {
+                                    try {
+                                        if (!Engine.isReady(appContext)) Engine.install(appContext)
+                                        check(Engine.isReady(appContext)) {
+                                            (Engine.state.value as? Engine.State.Failed)?.message ?: "Не удалось установить QEMU."
+                                        }
+                                        if (fromDisk) {
+                                            WindowsVm.importDisk(appContext, uri) { progress = it }
+                                            if (uri.scheme == "file") withContext(Dispatchers.IO) {
+                                                runCatching { ImageDownloads.clear(appContext, ImageDownloads.Kind.DISK) }
+                                            }
+                                        } else {
+                                            WindowsVm.create(appContext, uri, mediaName, edition, account.trim(), password) { progress = it }
+                                        }
+                                        VmService.start(context)
+                                        onStarted()
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        error = e.localizedMessage ?: "Подготовка образа завершилась ошибкой."
+                                    } finally {
+                                        busy = false
+                                    }
+                                }
+                            },
+                        ) { Text(if (fromDisk) "Импортировать и запустить" else "Установить Windows 11 ${edition.label}") }
+                    }
+                    DeviceCheck()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionTitle(title: String) {
+    Text(title, Modifier.semantics { heading() }, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+}
+
+@Composable
+private fun ImageSummary(title: String, name: String) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Icon(Glyphs.Check, null, Modifier.size(22.dp), tint = Pane.Mint)
+        Column {
+            Text(title, color = Pane.Mint, fontWeight = FontWeight.Medium)
+            Text(name, color = Secondary, fontSize = 14.sp, lineHeight = 20.sp)
+        }
+    }
+}
+
+@Composable
+private fun SetupChoice(icon: ImageVector, title: String, detail: String, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 17.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon, null, Modifier.size(24.dp), tint = Pane.Accent)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(title, fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold)
+            Text(detail, color = Secondary, fontSize = 14.sp, lineHeight = 20.sp)
+        }
+        Icon(Glyphs.Back, null, Modifier.size(18.dp).rotate(180f).align(Alignment.CenterVertically), tint = Secondary)
+    }
+}
+
+@Composable
+private fun ImageSourceScreen(mode: SetupMode, onSelect: (Uri, String) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val kind = if (mode == SetupMode.READY) ImageDownloads.Kind.DISK else ImageDownloads.Kind.ISO
+    val quick = mode == SetupMode.QUICK
+    var image by rememberSaveable { mutableStateOf(WindowsMedia.ENGLISH) }
+    var directLink by remember { mutableStateOf("") }
+    var showLink by rememberSaveable { mutableStateOf(kind == ImageDownloads.Kind.DISK) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var showMicrosoft by rememberSaveable { mutableStateOf(false) }
+    var revision by remember { mutableIntStateOf(0) }
+    var download by remember(kind) { mutableStateOf<ImageDownloads.State?>(null) }
+    LaunchedEffect(kind, revision) {
+        while (true) {
+            download = withContext(Dispatchers.IO) {
+                try {
+                    ImageDownloads.state(ctx, kind)
+                } catch (_: Exception) {
+                    ImageDownloads.State.Failed("Системный загрузчик Android недоступен.")
+                }
+            }
+            delay(if (download is ImageDownloads.State.Active) 900 else 2_500)
+        }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    val name = withContext(Dispatchers.IO) { displayName(ctx, uri) }
+                    onSelect(uri, name)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    error = "Не удалось открыть выбранный файл. Выберите локальный образ."
+                }
+            }
+        }
+    }
+
+    fun changeDownload(action: () -> Unit) {
+        error = null
+        val previous = download
+        download = null
+        try {
+            action()
+            revision++
+        } catch (e: Exception) {
+            download = previous
+            error = e.localizedMessage ?: "Не удалось запустить загрузку."
+        }
+    }
+
+    fun openMicrosoftInBrowser() {
+        try {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(MicrosoftIso)))
+        } catch (_: Exception) {
+            error = "Откройте microsoft.com/software-download/windows11arm64 в браузере."
+        }
+    }
+
+    if (showMicrosoft) {
+        MicrosoftIsoPicker(
+            onDismiss = { showMicrosoft = false },
+            onBrowser = { showMicrosoft = false; showLink = true; openMicrosoftInBrowser() },
+            onLink = { url ->
+                if (showMicrosoft) {
+                    showMicrosoft = false
+                    changeDownload { ImageDownloads.start(ctx, kind, ImageDownloads.directLink(url, kind)) }
+                }
+            },
+        )
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (kind == ImageDownloads.Kind.DISK) {
+            Text("Подключите уже установленную Windows 11 Pro English для ARM64.", color = Secondary)
+        } else if (quick) {
+            SectionTitle("Windows 11 25H2 ARM64")
+            Text("Мастер скачает ISO на английском (США), установит Pro и создаст локальную учётную запись.", color = Secondary)
+        } else {
+            SectionTitle("Windows 11 25H2 ARM64")
+            if (download is ImageDownloads.State.Empty || download is ImageDownloads.State.Failed) {
+                Text("Язык установочного образа", color = Secondary)
+                Column(Modifier.fillMaxWidth().selectableGroup().clip(ActionShape).background(Surface)) {
+                    WindowsMedia.entries.forEach { option ->
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 50.dp).background(if (image == option) Selected else Surface)
+                                .selectable(image == option, role = Role.RadioButton) { image = option }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            RadioButton(selected = image == option, onClick = null)
+                            Text(option.language, fontWeight = if (option == image) FontWeight.SemiBold else FontWeight.Normal)
                         }
                     }
                 }
             }
+        }
+
+        when (val state = download) {
+            null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            is ImageDownloads.State.Active -> {
+                SectionTitle("Загрузка образа")
+                Text(state.name, fontSize = 14.sp)
+                Text(state.description, color = Secondary)
+                DownloadProgress(state.progress)
+                OutlinedButton(onClick = { changeDownload { ImageDownloads.clear(ctx, kind) } }) { Text("Отменить загрузку") }
+            }
+            is ImageDownloads.State.Ready -> {
+                ImageSummary("Загрузка завершена", state.name)
+                val matching = !quick || state.name == WindowsMedia.ENGLISH.filename
+                if (!matching) Text("Скачан другой ISO. Откройте его через выбор выпуска или удалите, чтобы скачать English (US).", color = Secondary)
+                Button(enabled = matching, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp), shape = ActionShape, onClick = { onSelect(Uri.fromFile(state.file), state.name) }) {
+                    Text(if (kind == ImageDownloads.Kind.DISK) "Использовать скачанный диск" else "Использовать скачанный ISO")
+                }
+                TextButton(onClick = { changeDownload { ImageDownloads.clear(ctx, kind) } }) { Text("Удалить скачанный файл") }
+            }
+            else -> {
+                if (state is ImageDownloads.State.Failed) Text(state.message, color = Pane.Danger)
+                if (kind == ImageDownloads.Kind.ISO) {
+                    Button(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp), shape = ActionShape,
+                        onClick = { changeDownload { ImageDownloads.start(ctx, kind, (if (quick) WindowsMedia.ENGLISH else image).download()) } },
+                    ) { Text("Скачать ISO • ${(if (quick) WindowsMedia.ENGLISH else image).language}") }
+                }
+                if (!quick && kind == ImageDownloads.Kind.ISO) {
+                    HorizontalDivider(color = Line)
+                    OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp), shape = ActionShape, onClick = { showMicrosoft = true }) {
+                        Text("Выбрать ISO на сайте Microsoft")
+                    }
+                    TextButton(onClick = { showLink = !showLink }) { Text(if (showLink) "Скрыть поле ссылки" else "Вставить ссылку на ISO") }
+                }
+                if (showLink) {
+                    if (kind == ImageDownloads.Kind.ISO) {
+                        Text("Откройте страницу Microsoft, выберите ARM64 и скопируйте ссылку с кнопки скачивания ISO.", color = Secondary)
+                        TextButton(onClick = ::openMicrosoftInBrowser) { Text("Открыть страницу Microsoft") }
+                    } else {
+                        Text("Нужна прямая ссылка на полный диск QCOW2 из доверенного источника.", color = Secondary)
+                    }
+                    OutlinedTextField(
+                        directLink, { directLink = it }, shape = ActionShape, label = { Text("Прямая ссылка HTTPS") },
+                        singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        enabled = directLink.isNotBlank(), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp), shape = ActionShape,
+                        onClick = { changeDownload { ImageDownloads.start(ctx, kind, ImageDownloads.directLink(directLink, kind)) } },
+                    ) { Text(if (kind == ImageDownloads.Kind.DISK) "Скачать готовый диск" else "Скачать ISO по ссылке") }
+                }
+            }
+        }
+        error?.let { Text(it, color = Pane.Danger) }
+        if (!quick) {
+            OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp), shape = ActionShape, onClick = { picker.launch(arrayOf("*/*")) }) {
+                Text(if (kind == ImageDownloads.Kind.DISK) "Выбрать файл QCOW2" else "Выбрать локальный ISO")
+            }
+        }
+    }
+}
+
+private fun displayName(context: Context, uri: Uri): String =
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+        if (it.moveToFirst()) it.getString(0) else null
+    } ?: "Локальный образ Windows"
+
+@Composable
+private fun DownloadProgress(progress: Float) {
+    if (progress < 0f) LinearProgressIndicator(Modifier.fillMaxWidth())
+    else {
+        val fraction = progress.coerceIn(0f, 1f)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.weight(1f))
+            Text("${(fraction * 100).toInt()} %", color = Pane.Accent, fontWeight = FontWeight.SemiBold)
         }
     }
 }
@@ -125,239 +462,18 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
 @Composable
 private fun DeviceCheck() {
     val ctx = LocalContext.current
-    val memory = remember(ctx) {
+    val available = remember(ctx) { StatFs(ctx.filesDir.path).availableBytes }
+    val totalMemory = remember(ctx) {
         val manager = ctx.getSystemService(ActivityManager::class.java)
-        ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
+        ActivityManager.MemoryInfo().also(manager::getMemoryInfo).totalMem
     }
-    val guestMemory = WindowsVm.settings(ctx).ramMb
-    val freeBytes by produceState(StatFs(ctx.filesDir.path).availableBytes, ctx) {
-        while (true) {
-            value = StatFs(ctx.filesDir.path).availableBytes
-            delay(3_000)
-        }
-    }
-    val storageLow = freeBytes < 30_000_000_000L
-    val memoryLow = guestMemory < 4096 || memory.totalMem < 7_000L * 1024 * 1024
-
-    Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(16.dp)) {
-        Text("Device check", color = Pane.Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-        Text(
-            "%.1f GB RAM in Android · %.1f GiB assigned to Windows".format(memory.totalMem / 1e9, guestMemory / 1024.0),
-            color = if (memoryLow) Pane.Amber else Pane.Dim, fontSize = 13.sp,
-        )
-        Text(
-            "%.1f GB free for the virtual machine".format(freeBytes / 1e9),
-            color = if (storageLow) Pane.Amber else Pane.Dim, fontSize = 13.sp,
-        )
-        if (memoryLow || storageLow) {
-            Text(
-                "For this preview, aim for a phone with 8 GB RAM, 4 GiB assigned to Windows and about 30 GB free after downloading the ISO.",
-                color = Pane.Amber, fontSize = 13.sp,
-            )
-        }
-    }
-}
-
-@Composable
-private fun Steps(step: Int) {
-    Row(Modifier.widthIn(max = 640.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        listOf("Engine", "Windows image", "Your account").forEachIndexed { i, label ->
-            val fill by animateFloatAsState(if (i <= step) 1f else 0f, spring(dampingRatio = 0.8f, stiffness = 120f), label = "seg")
-            Column(Modifier.weight(1f)) {
-                Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x22FFFFFF))) {
-                    Box(Modifier.fillMaxWidth(fill).fillMaxHeight().background(Brush.horizontalGradient(listOf(Pane.Accent, Pane.Violet))))
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(label, color = if (i <= step) Pane.Ink else Pane.Faint, fontSize = 13.sp)
-            }
-        }
-    }
-}
-
-@Composable
-private fun Panel(title: String, body: String, content: @Composable () -> Unit) {
-    Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(30.dp)).padding(26.dp)) {
-        Text(title, color = Pane.Ink, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(8.dp))
-        Text(body, color = Pane.Dim, fontSize = 15.sp, lineHeight = 22.sp)
-        Spacer(Modifier.height(22.dp))
-        content()
-    }
-}
-
-@Composable
-private fun EngineStep(engine: Engine.State) {
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    Panel(
-        "Get the engine",
-        "Pane runs Windows inside QEMU, an open-source emulator, on a small Alpine Linux. It downloads once, about 40 MB.",
-    ) {
-        when (engine) {
-            is Engine.State.Working -> {
-                Text(engine.step, color = Pane.Ink, fontSize = 15.sp)
-                Spacer(Modifier.height(12.dp))
-                Progress(engine.progress)
-            }
-            Engine.State.Ready -> Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Glyphs.Check, null, tint = Pane.Mint)
-                Spacer(Modifier.width(10.dp))
-                Text("Engine ready", color = Pane.Ink, fontSize = 16.sp)
-            }
-            else -> Column {
-                if (engine is Engine.State.Failed) {
-                    Text(engine.message, color = Pane.Danger, fontSize = 13.sp)
-                    Spacer(Modifier.height(16.dp))
-                }
-                PrimaryButton(if (engine is Engine.State.Failed) "Try again" else "Download engine", icon = Glyphs.Download) {
-                    scope.launch { Engine.install(ctx.applicationContext) }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun Progress(value: Float) {
-    val shown by animateFloatAsState(value.coerceIn(0f, 1f), spring(stiffness = 60f), label = "progress")
-    val sweep by rememberInfiniteTransition(label = "indeterminate")
-        .animateFloat(-0.4f, 1.1f, infiniteRepeatable(tween(1400, easing = LinearEasing)), label = "sweep")
-    Box(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)).background(Color(0x22FFFFFF))) {
-        if (value < 0) {
-            Box(Modifier.fillMaxWidth(0.35f).fillMaxHeight().graphicsLayer { translationX = sweep * size.width * 2.8f }
-                .background(Brush.horizontalGradient(listOf(Color.Transparent, Pane.Accent, Color.Transparent))))
-        } else {
-            Box(Modifier.fillMaxWidth(shown).fillMaxHeight().background(Brush.horizontalGradient(listOf(Pane.Accent, Pane.Violet))))
-        }
-    }
-}
-
-@Composable
-private fun IsoStep(onPick: (File) -> Unit) {
-    val ctx = LocalContext.current
-    var granted by remember { mutableStateOf(ctx.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) }
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
-    var scan by remember { mutableIntStateOf(0) }
-    val isos = remember(granted, scan) {
-        if (!granted) emptyList()
-        else Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).listFiles()
-            ?.filter { it.isFile && it.name.endsWith(".iso", ignoreCase = true) }?.sortedByDescending { it.lastModified() }.orEmpty()
-    }
-    val freeGb = remember { StatFs(ctx.filesDir.path).availableBytes / 1e9 }
-
-    Panel(
-        "Get Windows 11 from Microsoft",
-        "Download the official Windows 11 Arm64 ISO (about 6 GB) in your browser and keep it in Downloads. " +
-            "Pick any language; English keeps setup fully automatic.",
-    ) {
-        GhostButton("Open Microsoft's download page", icon = Glyphs.Open) {
-            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(MICROSOFT_ISO)))
-        }
-        Spacer(Modifier.height(20.dp))
-        if (!granted) {
-            PrimaryButton("Let Pane read Downloads", icon = Glyphs.Disc) { ask.launch(Manifest.permission.READ_EXTERNAL_STORAGE) }
-            return@Panel
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(if (isos.isEmpty()) "No ISO in Downloads yet." else "Found in Downloads", color = Pane.Dim, fontSize = 14.sp, modifier = Modifier.weight(1f))
-            IconChip(Glyphs.Refresh) { scan++ }
-        }
-        Spacer(Modifier.height(12.dp))
-        isos.forEach { f ->
-            val arm = f.name.contains("arm64", true) || f.name.contains("aarch64", true)
-            Row(
-                Modifier.fillMaxWidth().padding(vertical = 5.dp).pressable(arm) { onPick(f) }.glass(RoundedCornerShape(20.dp)).padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Glyphs.Disc, null, tint = if (arm) Pane.Accent else Pane.Faint)
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(f.name, color = if (arm) Pane.Ink else Pane.Faint, fontSize = 15.sp)
-                    Text(
-                        "%.1f GB".format(f.length() / 1e9) + if (arm) "" else " · x64 ISOs can't run here, get the Arm64 one",
-                        color = Pane.Faint, fontSize = 12.sp,
-                    )
-                }
-                if (arm) Text("Use", color = Pane.Accent, fontWeight = FontWeight.SemiBold)
-            }
-        }
-        Spacer(Modifier.height(14.dp))
-        Text(
-            "Windows needs about 30 GB on this device. %.0f GB free.".format(freeGb),
-            color = if (freeGb < 30) Pane.Amber else Pane.Faint, fontSize = 13.sp,
-        )
-    }
-}
-
-@Composable
-private fun AccountStep(iso: File, onStarted: () -> Unit) {
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var edition by remember { mutableStateOf(WindowsVm.Edition.HOME) }
-    var name by remember { mutableStateOf("User") }
-    var password by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val s = remember { WindowsVm.settings(ctx) }
-
-    Panel(
-        "Your Windows account",
-        "Setup runs on its own and restarts a few times. Expect 1 to 3 hours on this device. Keep it plugged in.",
-    ) {
-        Text("Edition", color = Pane.Dim, fontSize = 13.sp)
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.glass(RoundedCornerShape(18.dp)).padding(4.dp)) {
-            WindowsVm.Edition.entries.forEach { e ->
-                val on = e == edition
-                Text(
-                    "Windows 11 ${e.label}", color = if (on) Pane.Night else Pane.Ink, fontWeight = FontWeight.Medium,
-                    modifier = Modifier.pressable { edition = e }.clip(RoundedCornerShape(14.dp))
-                        .background(if (on) Pane.Accent else Color.Transparent).padding(horizontal = 18.dp, vertical = 10.dp),
-                )
-            }
-        }
-        Spacer(Modifier.height(18.dp))
-        Field("User name", name) { name = it.filter { c -> c !in "\"/\\[]:;|=,+*?<>@" }.take(20) }
-        Spacer(Modifier.height(12.dp))
-        Field("Password (optional)", password, secret = true) { password = it }
-        Spacer(Modifier.height(18.dp))
-        Text(
-            "Windows gets ${s.ramMb / 1024} GB of memory and ${s.cpus} cores. Its disk grows as needed. " +
-                "Activation uses your own Windows license.",
-            color = Pane.Faint, fontSize = 13.sp, lineHeight = 19.sp,
-        )
-        Spacer(Modifier.height(22.dp))
-        error?.let {
-            Text(it, color = Pane.Danger, fontSize = 13.sp)
-            Spacer(Modifier.height(12.dp))
-        }
-        if (busy) {
-            Text("Preparing the virtual PC", color = Pane.Ink, fontSize = 15.sp)
-            Spacer(Modifier.height(12.dp))
-            Progress(-1f)
-        } else {
-            PrimaryButton("Install Windows 11", icon = Glyphs.Play, enabled = name.isNotBlank()) {
-                busy = true
-                scope.launch {
-                    runCatching { WindowsVm.create(ctx.applicationContext, iso, edition, name.trim(), password) }
-                        .onSuccess { VmService.start(ctx); onStarted() }
-                        .onFailure { error = it.message; busy = false }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun Field(label: String, value: String, secret: Boolean = false, onChange: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(18.dp)).padding(horizontal = 18.dp, vertical = 12.dp)) {
-        Text(label, color = Pane.Faint, fontSize = 12.sp)
-        BasicTextField(
-            value, onChange, singleLine = true,
-            textStyle = TextStyle(color = Pane.Ink, fontSize = 17.sp),
-            cursorBrush = SolidColor(Pane.Accent),
-            visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-        )
+    val memory = WindowsVm.settings(ctx).ramMb
+    HorizontalDivider(color = Line)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        ResourceRow("Память устройства", "%.1f ГБ".format(totalMemory / 1e9))
+        ResourceRow("Выделено Windows", "%.1f ГиБ".format(memory / 1024.0),
+            if (memory < 4096) Pane.Amber else Pane.Ink)
+        ResourceRow("Свободно на устройстве", "%.1f ГБ".format(available / 1e9),
+            if (available < 30_000_000_000L) Pane.Amber else Pane.Ink)
     }
 }
