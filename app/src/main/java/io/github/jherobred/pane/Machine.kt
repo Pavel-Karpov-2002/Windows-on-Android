@@ -77,8 +77,8 @@ fun MachineScreen(onHome: () -> Unit) {
     }
     // Also press Enter through the screen connection while the disk is empty, for the installer's "Press any
     // key to boot from CD or DVD". The service does the same over QMP; this path is the one proven on phones.
-    LaunchedEffect(vm is VmState.Running) {
-        if (vm is VmState.Running && WindowsVm.isDiskFresh(ctx)) {
+    LaunchedEffect(vm) {
+        if ((vm as? VmState.Running)?.autoEnter == true && WindowsVm.isDiskFresh(ctx)) {
             repeat(200) {
                 delay(1500)
                 if (!WindowsVm.isDiskFresh(ctx)) return@LaunchedEffect
@@ -192,7 +192,8 @@ fun MachineScreen(onHome: () -> Unit) {
 
         // During setup: how long it has been, and a way to say it's done.
         if (!installed && vm is VmState.Running) {
-            val since = (vm as VmState.Running).since
+            val session = vm as VmState.Running
+            val since = session.since
             val minutes by produceState(0L, since) { while (true) { value = (System.currentTimeMillis() - since) / 60_000; delay(15_000) } }
             Column(
                 Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(12.dp)
@@ -201,11 +202,11 @@ fun MachineScreen(onHome: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text("Установка Windows · $minutes мин", color = Pane.Ink, fontSize = 14.sp)
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    // fs1: contains the installer boot manager without the CD/DVD confirmation prompt.
+                if (session.pxe) {
+                    Text("UEFI не нашёл загрузчик и перешёл к сети. Остановите машину и выберите «Заменить установочный ISO».",
+                        color = Pane.Ink, fontSize = 14.sp, lineHeight = 19.sp)
+                    GhostButton("Остановить и вернуться") { VmService.kill(ctx) }
+                } else {
                     GhostButton("Установка из UEFI") { view?.type("fs1:\\efi\\boot\\bootaa64.efi\n") }
                     GhostButton("Вижу рабочий стол") {
                         WindowsVm.markInstalled(ctx)

@@ -3,6 +3,8 @@ package io.github.jherobred.pane
 import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
+import android.system.Os
+import android.system.OsConstants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -43,20 +45,39 @@ object WindowsVm {
         return external?.let(::File)?.takeIf(File::isFile)
     }
 
-    fun settings(ctx: Context): Settings {
-        val am = ctx.getSystemService(ActivityManager::class.java)
-        val totalMb = ActivityManager.MemoryInfo().also(am::getMemoryInfo).totalMem shr 20
-        // Android needs room too: 8 GB phones give Windows 4 GB, 12 GB and up give it 6 GB.
-        val ram = when {
-            totalMb >= 11_000 -> 6144
+    data class Hardware(val totalMb: Int, val cores: Int) {
+        val maxRam = (totalMb / 512 * 512).coerceAtLeast(2048)
+        val recommendedRam = (totalMb * 3 / 4 / 512 * 512).coerceAtLeast(2048)
+        val defaultRam = when {
+            totalMb >= 10_240 -> 6144
             totalMb >= 7_000 -> 4096
             else -> 3072
         }
-        val p = prefs(ctx)
-        return Settings(p.getInt("ram", ram), p.getInt("cpus", Runtime.getRuntime().availableProcessors().coerceAtMost(4)))
+
+        // Old previews could save the exact 75% boundary, e.g. 8334 MiB.
+        fun normalize(settings: Settings) = Settings(
+            settings.ramMb.coerceIn(2048, maxRam) / 512 * 512,
+            settings.cpus.coerceIn(1, cores),
+        )
     }
 
-    fun save(ctx: Context, s: Settings) = prefs(ctx).edit().putInt("ram", s.ramMb).putInt("cpus", s.cpus).apply()
+    fun hardware(ctx: Context): Hardware {
+        val am = ctx.getSystemService(ActivityManager::class.java)
+        val totalMb = ActivityManager.MemoryInfo().also(am::getMemoryInfo).totalMem shr 20
+        val configured = Os.sysconf(OsConstants._SC_NPROCESSORS_CONF).toInt()
+        return Hardware(totalMb.toInt(), maxOf(configured, Runtime.getRuntime().availableProcessors()))
+    }
+
+    fun settings(ctx: Context): Settings {
+        val device = hardware(ctx)
+        val p = prefs(ctx)
+        return device.normalize(Settings(p.getInt("ram", device.defaultRam), p.getInt("cpus", device.cores.coerceAtMost(4))))
+    }
+
+    fun save(ctx: Context, s: Settings) {
+        val normalized = hardware(ctx).normalize(s)
+        prefs(ctx).edit().putInt("ram", normalized.ramMb).putInt("cpus", normalized.cpus).apply()
+    }
 
     /** True while the disk is still empty, which is when the installer's "Press any key" prompt shows. */
     fun isDiskFresh(ctx: Context) = !isInstalled(ctx) && File(dir(ctx), "disk.qcow2").length() < (200L shl 20)
@@ -87,6 +108,24 @@ object WindowsVm {
         Engine.run(Engine.proot(ctx, listOf("qemu-img", "create", "-f", "qcow2", File(stage, "disk.qcow2").path, "128G"), listOf(stage.path)))
         prepareSetupDisc(ctx, stage)
         if (source.scheme == "file") File(stage, "installer.path").writeText(iso.canonicalPath)
+    }
+
+    suspend fun replaceInstaller(ctx: Context, source: Uri, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
+        preparation.withLock {
+            check(isCreated(ctx) && isDiskFresh(ctx)) { "Установка уже началась. Диск сохранён." }
+            val directory = dir(ctx)
+            val temp = File(directory, "installer.part")
+            try {
+                VmMedia.copy(ctx, source, temp, onProgress)
+                VmMedia.iso(temp)
+                currentCoroutineContext().ensureActive()
+                Files.move(temp.toPath(), File(directory, "installer.iso").toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                Unit
+            } finally {
+                temp.delete()
+            }
+        }
     }
 
     suspend fun importDisk(ctx: Context, source: Uri, onProgress: (Float) -> Unit) = prepare(ctx) { stage ->
@@ -149,6 +188,11 @@ object WindowsVm {
     fun qemuArgs(ctx: Context): List<String> {
         val s = settings(ctx)
         val d = dir(ctx).path
+        val fresh = isDiskFresh(ctx)
+        val installer = iso(ctx)
+        if (fresh) {
+            VmMedia.iso(checkNotNull(installer) { "Установочный ISO недоступен. Выберите другой ISO в главном меню." })
+        }
         // Translated code cache: bigger is faster, but it comes out of the phone's RAM.
         val tb = if (s.ramMb >= 6144) 512 else 256
         val args = mutableListOf(
@@ -164,7 +208,8 @@ object WindowsVm {
             // ponytail: ramfb is stuck at 1024x768 with stock firmware. virtio-gpu + viogpudo or a patched
             // firmware would give native resolution, at a cost in emulation speed.
             "-device", "ramfb",
-            "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet",
+            // Five devices on the default four ports put both boot discs behind an extra USB hub.
+            "-device", if (fresh) "qemu-xhci,p2=8,p3=8" else "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet",
             "-audiodev", "none,id=snd", "-device", "usb-audio,audiodev=snd",
             // No bootindex: with one, edk2 rebuilds its boot list from QEMU's hints, can't match the USB
             // installer disc on ARM, and drops it. The default order already tries the USB disc first.
@@ -173,9 +218,9 @@ object WindowsVm {
             "-nic", "user,model=virtio-net-pci",
             "-vnc", "unix:$d/vnc.sock,audiodev=snd",
             "-qmp", "unix:$d/qmp.sock,server=on,wait=off",
-            "-monitor", "none", "-serial", "none",
+            "-monitor", "none", "-serial", if (fresh) "file:$d/uefi.log" else "none",
         )
-        iso(ctx)?.let {
+        installer?.let {
             val isoPath = it.path.replace(",", ",,")
             args += listOf("-device", "usb-storage,drive=install", "-drive", "if=none,id=install,format=raw,media=cdrom,readonly=on,file=$isoPath")
         }

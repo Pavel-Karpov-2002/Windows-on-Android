@@ -89,7 +89,8 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
     val appContext = context.applicationContext
     val engine by Engine.state.collectAsState()
     val scope = rememberCoroutineScope()
-    var mode by rememberSaveable { mutableStateOf<SetupMode?>(null) }
+    val replacing = rememberSaveable { WindowsVm.isCreated(context) }
+    var mode by rememberSaveable { mutableStateOf(if (replacing) SetupMode.CUSTOM else null) }
     var mediaUri by rememberSaveable { mutableStateOf<String?>(null) }
     var mediaName by rememberSaveable { mutableStateOf("") }
     var edition by rememberSaveable { mutableStateOf(WindowsVm.Edition.PRO) }
@@ -104,7 +105,7 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
         error = null
         when {
             mediaUri != null -> mediaUri = null
-            mode != null -> mode = null
+            mode != null && !replacing -> mode = null
             else -> onBack()
         }
     }
@@ -123,7 +124,7 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
                 Icon(Glyphs.Back, null, Modifier.size(18.dp))
                 Text("Назад")
             }
-            Text(mode?.heading ?: "Добавить Windows", Modifier.semantics { heading() },
+            Text(if (replacing) "Замена ISO" else mode?.heading ?: "Добавить Windows", Modifier.semantics { heading() },
                 fontSize = 29.sp, lineHeight = 34.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.SemiBold)
             when {
                 mode == null -> {
@@ -158,7 +159,9 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
                     val current = requireNotNull(mode)
                     val fromDisk = current == SetupMode.READY
                     ImageSummary("Выбран файл", mediaName)
-                    if (!fromDisk) {
+                    if (replacing) {
+                        Text("Приложение проверит загрузчик ARM64 и скопирует ISO во внутреннюю память. Виртуальный диск и настройки сохранятся.", color = Secondary)
+                    } else if (!fromDisk) {
                         if (current == SetupMode.CUSTOM) {
                             SectionTitle("Выпуск Windows 11")
                             Row(Modifier.fillMaxWidth().selectableGroup().clip(ActionShape).background(Surface)) {
@@ -216,7 +219,9 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
                                         check(Engine.isReady(appContext)) {
                                             (Engine.state.value as? Engine.State.Failed)?.message ?: "Не удалось установить QEMU."
                                         }
-                                        if (fromDisk) {
+                                        if (replacing) {
+                                            WindowsVm.replaceInstaller(appContext, uri) { progress = it }
+                                        } else if (fromDisk) {
                                             WindowsVm.importDisk(appContext, uri) { progress = it }
                                             if (uri.scheme == "file") withContext(Dispatchers.IO) {
                                                 runCatching { ImageDownloads.clear(appContext, ImageDownloads.Kind.DISK) }
@@ -235,7 +240,7 @@ fun SetupScreen(onBack: () -> Unit, onStarted: () -> Unit) {
                                     }
                                 }
                             },
-                        ) { Text(if (fromDisk) "Импортировать и запустить" else "Установить Windows 11 ${edition.label}") }
+                        ) { Text(if (replacing) "Заменить ISO и запустить" else if (fromDisk) "Импортировать и запустить" else "Установить Windows 11 ${edition.label}") }
                     }
                     DeviceCheck()
                 }

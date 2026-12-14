@@ -1,6 +1,5 @@
 package io.github.jherobred.pane
 
-import android.app.ActivityManager
 import android.os.StatFs
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -108,9 +107,13 @@ fun HomeScreen(onSetup: () -> Unit, onOpen: () -> Unit) {
                     }
                 }
             }
+            if (created && !running && WindowsVm.isDiskFresh(context)) {
+                OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape,
+                    onClick = onSetup) { Text("Заменить установочный ISO") }
+            }
             Text("Ресурсы", fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                ResourceRow("Память Windows", "%.1f ГиБ".format(settings.ramMb / 1024.0))
+                ResourceRow("Память Windows", memoryLabel(settings.ramMb))
                 HorizontalDivider(color = Line)
                 ResourceRow("Ядра процессора", settings.cpus.toString())
                 HorizontalDivider(color = Line)
@@ -137,18 +140,26 @@ private fun SettingsPanel(open: Boolean, running: Boolean, onClose: () -> Unit) 
         ) {
             var s by remember { mutableStateOf(WindowsVm.settings(ctx)) }
             var confirmDelete by remember { mutableStateOf(false) }
-            val maxRam = (ctx.getSystemService(ActivityManager::class.java).let { am ->
-                ActivityManager.MemoryInfo().also(am::getMemoryInfo).totalMem shr 20
-            } * 3 / 4).toInt()
+            val device = remember { WindowsVm.hardware(ctx) }
             Text("Настройки Windows 11", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             Text(if (running) "Для изменения настроек завершите работу Windows." else "Настройки применятся при следующем запуске.",
                 color = Secondary, fontSize = 14.sp)
-            Stepper("Память", "${s.ramMb / 1024.0} ГиБ".replace(".0 ", " "), enabled = !running,
-                onMinus = { s = s.copy(ramMb = (s.ramMb - 512).coerceAtLeast(2048)) },
-                onPlus = { s = s.copy(ramMb = (s.ramMb + 512).coerceAtMost(maxRam)) })
-            Stepper("Ядра процессора", "${s.cpus}", enabled = !running,
-                onMinus = { s = s.copy(cpus = (s.cpus - 1).coerceAtLeast(1)) },
-                onPlus = { s = s.copy(cpus = (s.cpus + 1).coerceAtMost(Runtime.getRuntime().availableProcessors())) })
+            Stepper("Память Windows", memoryLabel(s.ramMb),
+                canDecrease = !running && s.ramMb > 2048,
+                canIncrease = !running && s.ramMb < device.maxRam,
+                onMinus = { s = s.copy(ramMb = s.ramMb - 512) },
+                onPlus = { s = s.copy(ramMb = s.ramMb + 512) })
+            val highMemory = s.ramMb > device.recommendedRam
+            Text(
+                if (highMemory) "Android может остановить Windows при нехватке памяти. Рекомендуется до ${memoryLabel(device.recommendedRam)}."
+                else "Рекомендуется до ${memoryLabel(device.recommendedRam)}. Остальная память нужна Android и QEMU.",
+                color = if (highMemory) Pane.Amber else Secondary, fontSize = 14.sp,
+            )
+            Stepper("Ядра процессора", s.cpus.toString(),
+                canDecrease = !running && s.cpus > 1,
+                canIncrease = !running && s.cpus < device.cores,
+                onMinus = { s = s.copy(cpus = s.cpus - 1) },
+                onPlus = { s = s.copy(cpus = s.cpus + 1) })
             Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape, onClick = {
                 if (!running) WindowsVm.save(ctx, s)
                 onClose()
@@ -167,17 +178,20 @@ private fun SettingsPanel(open: Boolean, running: Boolean, onClose: () -> Unit) 
     }
 }
 
+private fun memoryLabel(mb: Int): String =
+    if (mb % 1024 == 0) "${mb / 1024} ГиБ" else "${mb / 1024},5 ГиБ"
+
 @Composable
-private fun Stepper(label: String, value: String, enabled: Boolean, onMinus: () -> Unit, onPlus: () -> Unit) {
+private fun Stepper(label: String, value: String, canDecrease: Boolean, canIncrease: Boolean, onMinus: () -> Unit, onPlus: () -> Unit) {
     Column {
         Text(label, color = Secondary)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = onMinus, enabled = enabled, shape = ActionShape, contentPadding = PaddingValues(0.dp),
+            OutlinedButton(onClick = onMinus, enabled = canDecrease, shape = ActionShape, contentPadding = PaddingValues(0.dp),
                 modifier = Modifier.size(48.dp).semantics { contentDescription = "Уменьшить значение поля «$label»" }) {
                 Text("−", fontSize = 22.sp)
             }
             Text(value, fontSize = 18.sp, fontWeight = FontWeight.Medium)
-            OutlinedButton(onClick = onPlus, enabled = enabled, shape = ActionShape, contentPadding = PaddingValues(0.dp),
+            OutlinedButton(onClick = onPlus, enabled = canIncrease, shape = ActionShape, contentPadding = PaddingValues(0.dp),
                 modifier = Modifier.size(48.dp).semantics { contentDescription = "Увеличить значение поля «$label»" }) {
                 Text("+", fontSize = 22.sp)
             }

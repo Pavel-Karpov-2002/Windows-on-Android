@@ -25,7 +25,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -76,7 +78,7 @@ fun PaneTheme(content: @Composable () -> Unit) = MaterialTheme(
         primary = Pane.Accent, onPrimary = Pane.Night, background = Pane.Night, surface = Color(0xFF111522),
         onSurface = Pane.Ink, onBackground = Pane.Ink, surfaceVariant = Color(0xFF1A2030),
     ),
-    content = content,
+    content = { CompositionLocalProvider(LocalContentColor provides Pane.Ink, content = content) },
 )
 
 /** Slow drifting light behind every screen. */

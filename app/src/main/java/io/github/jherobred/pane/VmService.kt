@@ -13,12 +13,13 @@ import android.os.IBinder
 import android.os.PowerManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
+import java.io.RandomAccessFile
 import kotlin.concurrent.thread
 
 sealed interface VmState {
     data object Stopped : VmState
     data object Starting : VmState
-    data class Running(val since: Long) : VmState
+    data class Running(val since: Long, val autoEnter: Boolean, val pxe: Boolean = false) : VmState
     data class Failed(val log: String) : VmState
 }
 
@@ -63,12 +64,14 @@ class VmService : Service() {
         when (intent?.action) {
             SHUTDOWN -> thread { runCatching { qmp(this, "system_powerdown") } }
             KILL -> {
+                val target = process
                 killed = true
                 // proot shrugs off SIGTERM. Ask QEMU to quit; SIGKILL proot (and its children) if that fails.
                 thread {
+                    if (target == null || process !== target) return@thread
                     runCatching { qmp(this, "quit") }
                     Thread.sleep(3000)
-                    process?.destroyForcibly()
+                    if (process === target) target.destroyForcibly()
                 }
             }
             else -> if (process == null && !launching) {
@@ -89,14 +92,16 @@ class VmService : Service() {
         // Until Windows is on the disk: clean firmware settings (0.1.0 saved a boot list that skips the
         // installer disc) and a freshly built setup disc (0.1.0 and 0.1.1 shipped a broken driver folder).
         val fresh = WindowsVm.isDiskFresh(this)
+        val firmwareLog = File(dir, "uefi.log")
         val p = try {
             if (fresh) {
+                firmwareLog.delete()
                 WindowsVm.resetFirmware(this)
                 WindowsVm.prepareSetupDisc(this)
             }
             Engine.proot(this, WindowsVm.qemuArgs(this), WindowsVm.binds(this)).start()
         } catch (e: Exception) {
-            finish("Couldn't start QEMU: ${e.message}")
+            finish("Ошибка запуска. ${e.message}")
             return
         }
         process = p
@@ -133,14 +138,38 @@ class VmService : Service() {
             repeat(600) {
                 if (process !== p) return@thread
                 if (vnc.exists()) {
-                    state.value = VmState.Running(System.currentTimeMillis())
+                    val session = VmState.Running(System.currentTimeMillis(), autoEnter = fresh)
+                    if (!state.compareAndSet(VmState.Starting, session)) return@thread
                     getSystemService(NotificationManager::class.java).notify(1, notification("Windows 11 is running"))
                     // The installer's "Press any key to boot from CD or DVD" times out in a few seconds.
-                    // Keep pressing Enter for the first 5 minutes (slow phones reach it late), only while the
-                    // disk is empty.
-                    if (fresh) repeat(200) {
+                    // Slow phones may reach the prompt late. Stop sending keys shortly after the
+                    // firmware starts a boot entry, but keep watching for a fallback to PXE.
+                    var startedAt: Int? = null
+                    var current = session
+                    if (fresh) repeat(200) { tick ->
                         if (process !== p || !WindowsVm.isDiskFresh(this)) return@thread
-                        runCatching { qmp(this, "send-key", """{"keys":[{"type":"qcode","data":"ret"}]}""") }
+                        val bootLog = runCatching {
+                            RandomAccessFile(firmwareLog, "r").use { log ->
+                                val size = log.length()
+                                val tail = ByteArray(minOf(size, 8192L).toInt())
+                                log.seek(size - tail.size)
+                                log.readFully(tail)
+                                String(tail, Charsets.US_ASCII)
+                            }
+                        }.getOrDefault("")
+                        if ("Start PXE over" in bootLog) {
+                            state.compareAndSet(current, current.copy(autoEnter = false, pxe = true))
+                            return@thread
+                        }
+                        if (startedAt == null && "BdsDxe: starting Boot" in bootLog) startedAt = tick
+                        if (current.autoEnter && tick - (startedAt ?: tick) >= 15) {
+                            val watching = current.copy(autoEnter = false)
+                            if (!state.compareAndSet(current, watching)) return@thread
+                            current = watching
+                        }
+                        if (current.autoEnter) {
+                            runCatching { qmp(this, "send-key", """{"keys":[{"type":"qcode","data":"ret"}]}""") }
+                        }
                         Thread.sleep(1500)
                     }
                     return@thread
