@@ -51,6 +51,7 @@ internal fun HomeScreen(onSetup: (String, SetupAction) -> Unit, onOpen: () -> Un
     val vm by VmService.state.collectAsState()
     var refresh by remember { mutableIntStateOf(0) }
     var settingsOpen by remember { mutableStateOf(false) }
+    var clearIso by remember { mutableStateOf(false) }
     val running = vm is VmState.Running || vm is VmState.Starting
     val machines = remember(refresh, vm) { WindowsVm.store(context).ids().map { WindowsVm(it) } }
     val machine = remember(refresh, vm) {
@@ -74,7 +75,7 @@ internal fun HomeScreen(onSetup: (String, SetupAction) -> Unit, onOpen: () -> Un
         running -> "Открыть Windows"
         installed -> "Запустить Windows"
         created -> "Продолжить установку"
-        else -> "Добавить Windows"
+        else -> "Настроить Windows 11 Pro"
     }
 
     Box(Modifier.fillMaxSize().background(Workspace), contentAlignment = Alignment.TopCenter) {
@@ -120,7 +121,7 @@ internal fun HomeScreen(onSetup: (String, SetupAction) -> Unit, onOpen: () -> Un
                 DesktopBanner(machine.name(context))
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     if (!created) Text(status, fontWeight = FontWeight.Medium, color = Pane.Accent)
-                    if (!created) Text("Скачайте Windows с сайта Microsoft или подключите диск с уже установленной системой.",
+                    if (!created) Text("Укажите имя и пароль. Загрузку Windows и подготовку диска приложение выполнит автоматически.",
                         color = Secondary, fontSize = 15.sp, lineHeight = 21.sp)
                     if (failed) {
                         Text((vm as VmState.Failed).log.lineSequence().take(3).joinToString("\n"),
@@ -150,6 +151,10 @@ internal fun HomeScreen(onSetup: (String, SetupAction) -> Unit, onOpen: () -> Un
                 OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape,
                     onClick = { onSetup(machine.id, SetupAction.REPLACE_ISO) }) { Text("Заменить установочный ISO") }
             }
+            if (created && !running && !machine.isDiskFresh(context)) {
+                OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape,
+                    onClick = { onSetup(machine.id, SetupAction.RECOVERY) }) { Text("Восстановление с ISO") }
+            }
             Text("Ресурсы", fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 ResourceRow("Память Windows", memoryLabel(settings.ramMb))
@@ -165,7 +170,23 @@ internal fun HomeScreen(onSetup: (String, SetupAction) -> Unit, onOpen: () -> Un
             }
             OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape,
                 onClick = { settingsOpen = true }) { Text("Настройки виртуальной машины") }
+            if (!running && ImageDownloads.cachedPro(context) != null) {
+                TextButton(onClick = { clearIso = true }) { Text("Удалить ISO быстрого старта · 7,3 ГБ") }
+            }
         }
+        if (clearIso && !running) AlertDialog(
+            onDismissRequest = { clearIso = false },
+            title = { Text("Удалить загруженный ISO?") },
+            text = { Text("Диски машин сохранятся. Для нового быстрого старта понадобится повторная загрузка 7,3 ГБ.") },
+            dismissButton = { TextButton(onClick = { clearIso = false }) { Text("Отмена") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    ImageDownloads.clear(context, ImageDownloads.Kind.PRO)
+                    clearIso = false
+                    refresh++
+                }) { Text("Удалить", color = Pane.Danger) }
+            },
+        )
         SettingsPanel(machine, settingsOpen, running = running,
             onRecreate = {
                 settingsOpen = false

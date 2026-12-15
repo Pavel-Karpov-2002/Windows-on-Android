@@ -3,8 +3,13 @@ package io.github.jherobred.pane
 import android.app.DownloadManager
 import android.content.Context
 import android.os.Environment
+import android.os.StatFs
 import androidx.core.content.edit
 import androidx.core.net.toUri
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import java.security.MessageDigest
 import java.io.File
 import java.net.URI
 import java.util.UUID
@@ -30,7 +35,7 @@ internal enum class WindowsMedia(
 }
 
 internal object ImageDownloads {
-    enum class Kind(val extension: String) { ISO("iso"), DISK("qcow2") }
+    enum class Kind(val extension: String) { ISO("iso"), DISK("qcow2"), PRO("iso") }
 
     data class Request(val url: String, val filename: String, val expectedBytes: Long = 0)
 
@@ -45,6 +50,61 @@ internal object ImageDownloads {
         ctx.getSharedPreferences("image_download_${kind.name}", Context.MODE_PRIVATE)
 
     private fun manager(ctx: Context) = ctx.getSystemService(DownloadManager::class.java)
+
+    fun cachedPro(ctx: Context): File? {
+        val root = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return null
+        val path = prefs(ctx, Kind.PRO).getString("path", null) ?: return null
+        return File(root, path).takeIf { it.isFile && it.length() == WindowsMedia.ENGLISH.download().expectedBytes }
+    }
+
+    // The automatic edition has its own resumable job and never evicts a different user's ISO.
+    suspend fun englishPro(ctx: Context, report: (String, Float) -> Unit): File {
+        val media = WindowsMedia.ENGLISH
+        val request = media.download()
+        val regular = state(ctx, Kind.ISO)
+        val kind = when (regular) {
+            is State.Active -> if (regular.name == media.filename) Kind.ISO else Kind.PRO
+            is State.Ready -> if (regular.name == media.filename) Kind.ISO else Kind.PRO
+            else -> Kind.PRO
+        }
+        val existing = state(ctx, kind)
+        if (existing is State.Empty || existing is State.Failed) {
+            check(StatFs(ctx.filesDir.path).availableBytes >= ProSetup.MIN_FREE + request.expectedBytes) {
+                "Для загрузки и подготовки Windows нужно не менее 44 ГБ свободного места."
+            }
+            start(ctx, kind, request)
+        }
+        while (true) {
+            when (val item = state(ctx, kind)) {
+                is State.Active -> report("Windows 11 Pro · " + item.description, item.progress)
+                is State.Ready -> {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    item.file.inputStream().use { input ->
+                        val buffer = ByteArray(1024 * 1024)
+                        var total = 0L
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            digest.update(buffer, 0, count)
+                            total += count
+                            if (total % (32 * 1024 * 1024) == 0L) report("Проверка образа Microsoft", total.toFloat() / request.expectedBytes)
+                        }
+                    }
+                    val sha = digest.digest().joinToString("") { "%02x".format(it) }
+                    // Exact pinned 26200.6584 A64FRE en-US media, not the rolling web download.
+                    if (sha != "32cde0071ed8086b29bb6c8c3bf17ba9e3cdf43200537434a811a9b6cc2711a1") {
+                        if (kind == Kind.PRO) clear(ctx, kind)
+                        error("Контрольная сумма образа Microsoft не совпала. Установка остановлена.")
+                    }
+                    return item.file
+                }
+                is State.Failed -> error(item.message)
+                State.Empty -> error("Загрузка Windows отменена.")
+            }
+            delay(1000)
+        }
+    }
 
     fun directLink(raw: String, kind: Kind): Request {
         val uri = runCatching { URI(raw.trim()) }.getOrNull()
@@ -141,7 +201,7 @@ internal object ImageDownloads {
         val saved = prefs(ctx, kind)
         val id = saved.getLong("id", -1)
         if (id != -1L) {
-            val current = if (kind == Kind.ISO) state(ctx, kind) as? State.Ready else null
+            val current = if (kind != Kind.DISK) state(ctx, kind) as? State.Ready else null
             if (current != null && inUse(ctx, current.file)) {
                 ctx.getSharedPreferences("retained_isos", Context.MODE_PRIVATE).edit {
                     putString(id.toString(), current.file.path)

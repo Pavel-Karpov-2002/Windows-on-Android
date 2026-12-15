@@ -112,6 +112,14 @@ class WindowsVm(val id: String) {
     }
 
 
+    suspend fun createPro(
+        ctx: Context, iso: File, title: String, recreate: Boolean, user: String, password: String,
+        report: (String, Float) -> Unit,
+    ) = prepare(ctx, title, recreate) { stage ->
+        val answer = unattend(Edition.PRO, user, password, "en-US", firstBootOnly = true)
+        ProSetup.deploy(ctx, stage, iso, settings(ctx), answer, report)
+    }
+
     suspend fun create(
         ctx: Context,
         source: Uri,
@@ -224,11 +232,33 @@ class WindowsVm(val id: String) {
     /** Folders QEMU sees at their real paths: the machine's own files and shared storage, for the ISO. */
     fun binds(ctx: Context) = listOf(dir(ctx).path, "/storage")
 
-    fun qemuArgs(ctx: Context): List<String> {
+    // Recovery only attaches the user's ISO. Never mount setup.iso (its answer file wipes disk 0).
+    suspend fun recoveryImage(ctx: Context, source: Uri, onProgress: (Float) -> Unit): File =
+        withContext(Dispatchers.IO) {
+            preparation.withLock {
+                check(!VmService.busy() && isCreated(ctx)) { "Сначала остановите машину." }
+                val file = if (source.scheme == "file") File(requireNotNull(source.path))
+                    else File(dir(ctx), "recovery.iso")
+                try {
+                    if (source.scheme != "file") VmMedia.copy(ctx, source, file, onProgress)
+                    VmMedia.iso(file)
+                    file
+                } catch (e: Exception) {
+                    if (source.scheme != "file") file.delete()
+                    throw e
+                }
+            }
+        }
+
+    fun qemuArgs(ctx: Context, recovery: File? = null): List<String> {
         val s = settings(ctx)
         val d = dir(ctx).path
-        val fresh = isDiskFresh(ctx)
-        val installer = if (isInstalled(ctx)) null else installer(ctx)
+        val fresh = recovery == null && isDiskFresh(ctx)
+        val installer = recovery ?: if (isInstalled(ctx)) null else installer(ctx)
+        val vars = if (recovery == null) "vars.fd" else "recovery.fd"
+        if (recovery != null) {
+            File(Engine.root(ctx), "usr/share/qemu/edk2-arm-vars.fd").copyTo(File(d, vars), overwrite = true)
+        }
         if (fresh) {
             VmMedia.iso(checkNotNull(installer) { "Установочный ISO недоступен. Выберите другой ISO в главном меню." })
         }
@@ -242,7 +272,7 @@ class WindowsVm(val id: String) {
             "-cpu", "max,pauth-impdef=on",
             "-smp", "${s.cpus}", "-m", "${s.ramMb}M",
             "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-aarch64-code.fd",
-            "-drive", "if=pflash,format=raw,file=$d/vars.fd",
+            "-drive", "if=pflash,format=raw,file=$d/$vars",
             "-rtc", "base=localtime",
             // ponytail: ramfb is stuck at 1024x768 with stock firmware. virtio-gpu + viogpudo or a patched
             // firmware would give native resolution, at a cost in emulation speed.
@@ -250,20 +280,20 @@ class WindowsVm(val id: String) {
             // Five devices on the default four ports put both boot discs behind an extra USB hub.
             "-device", if (fresh) "qemu-xhci,p2=8,p3=8" else "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet",
             "-audiodev", "none,id=snd", "-device", "usb-audio,audiodev=snd",
-            // No bootindex: with one, edk2 rebuilds its boot list from QEMU's hints, can't match the USB
-            // installer disc on ARM, and drops it. The default order already tries the USB disc first.
-            "-device", "nvme,drive=disk,serial=pane0" + if (isImported(ctx)) ",bootindex=1" else "",
+            // Restrict completed machines to NVMe so EDK II falls back to Shell instead of PXE.
+            // USB setup and repair media need the firmware's default boot order.
+            "-device", "nvme,drive=disk,serial=pane0" + if (recovery == null && isInstalled(ctx)) ",bootindex=1" else "",
             "-drive", "if=none,id=disk,format=qcow2,file=$d/disk.qcow2,cache=writeback,discard=unmap,detect-zeroes=unmap",
-            "-nic", "user,model=virtio-net-pci",
+            "-nic", if (recovery != null) "none" else "user,model=virtio-net-pci",
             "-vnc", "unix:$d/vnc.sock,audiodev=snd",
             "-qmp", "unix:$d/qmp.sock,server=on,wait=off",
-            "-monitor", "none", "-serial", if (fresh) "file:$d/uefi.log" else "none",
+            "-monitor", "none", "-serial", if (fresh) "file:$d/uefi.log" else "unix:$d/uefi.sock,server=on,wait=off",
         )
         installer?.let {
             val isoPath = it.path.replace(",", ",,")
             args += listOf("-device", "usb-storage,drive=install", "-drive", "if=none,id=install,format=raw,media=cdrom,readonly=on,file=$isoPath")
         }
-        if (!isInstalled(ctx) && File(d, "setup.iso").exists()) {
+        if (recovery == null && !isInstalled(ctx) && File(d, "setup.iso").exists()) {
             args += listOf("-device", "usb-storage,drive=setup", "-drive", "if=none,id=setup,format=raw,media=cdrom,readonly=on,file=$d/setup.iso")
         }
         return args
@@ -278,7 +308,7 @@ class WindowsVm(val id: String) {
         ).firstOrNull { n.contains(it.first) }?.second
     }
 
-    private fun unattend(edition: Edition, user: String, password: String, lang: String?): String {
+    private fun unattend(edition: Edition, user: String, password: String, lang: String?, firstBootOnly: Boolean = false): String {
         fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
         val tz = android.icu.util.TimeZone.getWindowsID(java.util.TimeZone.getDefault().id) ?: "UTC"
         val c = """processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS""""
@@ -300,7 +330,7 @@ class WindowsVm(val id: String) {
             """<SynchronousCommand wcm:action="add"><Order>${i + 1}</Order><CommandLine>${esc(cmd)}</CommandLine></SynchronousCommand>"""
         }.joinToString("")
         val pw = """<Password><Value>${esc(password)}</Value><PlainText>true</PlainText></Password>"""
-        return """<?xml version="1.0" encoding="utf-8"?>
+        val xml = """<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
 <settings pass="windowsPE">
 ${intl?.let { """<component name="Microsoft-Windows-International-Core-WinPE" $c><SetupUILanguage><UILanguage>$lang</UILanguage></SetupUILanguage>$it</component>""" } ?: ""}
@@ -330,5 +360,8 @@ ${intl?.let { """<component name="Microsoft-Windows-International-Core" $c>$it</
 </settings>
 </unattend>
 """
+        if (!firstBootOnly) return xml
+        // This is copied into Windows/Panther, never pass disk setup instructions to the applied OS.
+        return xml.removeRange(xml.indexOf("<settings pass=\"windowsPE\""), xml.indexOf("<settings pass=\"oobeSystem\""))
     }
 }

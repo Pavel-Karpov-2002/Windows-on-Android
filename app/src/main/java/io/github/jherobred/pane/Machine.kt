@@ -32,6 +32,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -67,12 +69,46 @@ fun MachineScreen(onHome: () -> Unit) {
     var bar by remember { mutableStateOf(true) }
     var keysRow by remember { mutableStateOf(false) }
     var powerMenu by remember { mutableStateOf(false) }
+    var firmwareMenu by remember { mutableStateOf(false) }
+    var firmwareCommand by remember { mutableStateOf<String?>(null) }
+    val session = vm as? VmState.Running
+    var errorHidden by remember(session?.bootError) { mutableStateOf(false) }
     var keyboard by remember { mutableStateOf(false) }
     var trackpad by remember { mutableStateOf(true) }
     var sticky by remember { mutableStateOf(emptySet<Int>()) }
     var installed by remember { mutableStateOf(machine.isInstalled(ctx)) }
 
     FullScreen()
+    LaunchedEffect(firmwareCommand, session?.since) {
+        val command = firmwareCommand ?: return@LaunchedEffect
+        if (session != null) {
+            for (ch in command) {
+                if (VmService.state.value !is VmState.Running) break
+                view?.type(ch.toString())
+                delay(65)
+            }
+        }
+        firmwareCommand = null
+    }
+    if (firmwareMenu && session != null) {
+        AlertDialog(
+            onDismissRequest = { firmwareMenu = false },
+            title = { Text("Загрузка из UEFI") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Используйте только при пустой строке Shell>, если FS0 обозначает раздел диска NVMe.")
+                    for (path in listOf(FirmwareShell.WINDOWS, FirmwareShell.FALLBACK)) {
+                        TextButton(onClick = {
+                            firmwareMenu = false
+                            errorHidden = true
+                            firmwareCommand = "fs0:" + path + "\n"
+                        }) { Text(if (path == FirmwareShell.WINDOWS) "Windows Boot Manager" else "Загрузчик ARM64") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { firmwareMenu = false }) { Text("Закрыть") } },
+        )
+    }
     LaunchedEffect(vm) {
         if (vm is VmState.Stopped) { delay(400); onHome() }
     }
@@ -150,8 +186,8 @@ fun MachineScreen(onHome: () -> Unit) {
                         IconChip(Glyphs.Power, active = powerMenu) { powerMenu = !powerMenu; keysRow = false }
                     }
                     Text(
-                        if (trackpad) "Trackpad: drag to move, tap to click, two fingers to scroll or right-click"
-                        else "Touch: tap to click, hold to right-click, drag to drag",
+                        if (trackpad) "Тачпад · Коснитесь для щелчка, прокручивайте двумя пальцами"
+                        else "Касание · Удерживайте палец для правого щелчка",
                         color = Pane.Dim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
                     )
                     AnimatedVisibility(keysRow, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
@@ -161,6 +197,9 @@ fun MachineScreen(onHome: () -> Unit) {
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             val v = view
+                            if (session != null && firmwareCommand == null) {
+                                KeyChip("UEFI") { keysRow = false; firmwareMenu = true }
+                            }
                             KeyChip("Esc") { v?.tap(Keys.ESC) }
                             KeyChip("Tab") { v?.tap(Keys.TAB) }
                             for ((label, sc) in listOf("Win" to Keys.WIN, "Ctrl" to Keys.CTRL, "Alt" to Keys.ALT, "Shift" to Keys.SHIFT)) {
@@ -177,8 +216,8 @@ fun MachineScreen(onHome: () -> Unit) {
                     }
                     AnimatedVisibility(powerMenu, enter = scaleIn(initialScale = 0.9f) + fadeIn(), exit = fadeOut()) {
                         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GhostButton("Shut down", icon = Glyphs.Power) { powerMenu = false; VmService.shutdown(ctx) }
-                            GhostButton("Force stop", icon = Glyphs.Close, color = Pane.Danger) { powerMenu = false; VmService.kill(ctx) }
+                            GhostButton("Завершить", icon = Glyphs.Power) { powerMenu = false; VmService.shutdown(ctx) }
+                            GhostButton("Остановить", icon = Glyphs.Close, color = Pane.Danger) { powerMenu = false; VmService.kill(ctx) }
                         }
                     }
                 }
@@ -192,8 +231,29 @@ fun MachineScreen(onHome: () -> Unit) {
         }
 
         // During setup: how long it has been, and a way to say it's done.
-        if (!installed && vm is VmState.Running) {
-            val session = vm as VmState.Running
+        if (session?.bootError != null && !errorHidden) {
+            Column(
+                Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(12.dp)
+                    .widthIn(max = 540.dp).glass(RoundedCornerShape(20.dp), strong = true).padding(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(session.bootError, color = Pane.Ink, fontSize = 14.sp, lineHeight = 19.sp)
+                Text("Для восстановления остановите машину и выберите «Восстановление с ISO».", color = Pane.Dim, fontSize = 13.sp)
+                GhostButton("Остановить и вернуться") { VmService.kill(ctx) }
+                GhostButton("Скрыть") { errorHidden = true }
+            }
+        } else if (session?.recovery == true && !errorHidden) {
+            Column(
+                Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(12.dp)
+                    .widthIn(max = 540.dp).glass(RoundedCornerShape(20.dp), strong = true).padding(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("Выберите «Восстановить компьютер» (Repair my PC). Установка может удалить файлы.",
+                    color = Pane.Ink, fontSize = 14.sp, lineHeight = 19.sp)
+                GhostButton("Скрыть") { errorHidden = true }
+            }
+        } else if (!installed && session != null && !session.recovery && session.bootError == null) {
             val since = session.since
             val minutes by produceState(0L, since) { while (true) { value = (System.currentTimeMillis() - since) / 60_000; delay(15_000) } }
             Column(
@@ -208,7 +268,11 @@ fun MachineScreen(onHome: () -> Unit) {
                         color = Pane.Ink, fontSize = 14.sp, lineHeight = 19.sp)
                     GhostButton("Остановить и вернуться") { VmService.kill(ctx) }
                 } else {
-                    GhostButton("Установка из UEFI") { view?.type("fs1:\\efi\\boot\\bootaa64.efi\n") }
+                    if (machine.isDiskFresh(ctx)) {
+                        GhostButton("Установка из UEFI") { view?.type("fs1:" + FirmwareShell.FALLBACK + "\n") }
+                    } else {
+                        GhostButton("Загрузка с диска из UEFI") { firmwareMenu = true }
+                    }
                     GhostButton("Вижу рабочий стол") {
                         machine.markInstalled(ctx)
                         installed = true

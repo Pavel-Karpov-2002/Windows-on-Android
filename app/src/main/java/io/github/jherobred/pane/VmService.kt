@@ -19,7 +19,13 @@ import kotlin.concurrent.thread
 sealed interface VmState {
     data object Stopped : VmState
     data object Starting : VmState
-    data class Running(val since: Long, val autoEnter: Boolean, val pxe: Boolean = false) : VmState
+    data class Running(
+        val since: Long,
+        val autoEnter: Boolean,
+        val pxe: Boolean = false,
+        val bootError: String? = null,
+        val recovery: Boolean = false,
+    ) : VmState
     data class Failed(val log: String) : VmState
 }
 
@@ -35,14 +41,15 @@ class VmService : Service() {
 
         fun busy() = state.value.let { it is VmState.Running || it is VmState.Starting }
 
-        fun start(ctx: Context, machine: WindowsVm) {
+        fun start(ctx: Context, machine: WindowsVm, recovery: File? = null) {
             if (!WindowsVm.preparation.tryLock()) return
             try {
                 if (busy() || !machine.isCreated(ctx)) return
                 active = machine
                 machine.select(ctx)
                 state.value = VmState.Starting
-                ctx.startForegroundService(Intent(ctx, VmService::class.java).putExtra("machine", machine.id))
+                ctx.startForegroundService(Intent(ctx, VmService::class.java).putExtra("machine", machine.id)
+                    .putExtra("recovery", recovery?.path))
             } catch (e: Exception) {
                 state.value = VmState.Failed(e.localizedMessage ?: "Не удалось запустить машину.")
             } finally {
@@ -101,27 +108,30 @@ class VmService : Service() {
                 killed = false
                 startForeground(1, notification("Запуск · " + machine.name(this)))
                 state.value = VmState.Starting
-                thread(name = "qemu-launch") { launch(machine); launching = false }
+                val recovery = intent.getStringExtra("recovery")?.let(::File)
+                thread(name = "qemu-launch") { launch(machine, recovery); launching = false }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun launch(machine: WindowsVm) {
+    private fun launch(machine: WindowsVm, recovery: File?) {
         val dir = machine.dir(this)
         File(dir, "vnc.sock").delete()
         File(dir, "qmp.sock").delete()
         // Until Windows is on the disk: clean firmware settings (0.1.0 saved a boot list that skips the
         // installer disc) and a freshly built setup disc (0.1.0 and 0.1.1 shipped a broken driver folder).
-        val fresh = machine.isDiskFresh(this)
+        val fresh = recovery == null && machine.isDiskFresh(this)
         val firmwareLog = File(dir, "uefi.log")
+        val console = File(dir, "uefi.sock")
+        console.delete()
         val p = try {
             if (fresh) {
                 firmwareLog.delete()
                 machine.resetFirmware(this)
                 machine.prepareSetupDisc(this)
             }
-            Engine.proot(this, machine.qemuArgs(this), machine.binds(this)).start()
+            Engine.proot(this, machine.qemuArgs(this, recovery), machine.binds(this)).start()
         } catch (e: Exception) {
             finish("Ошибка запуска. ${e.message}")
             return
@@ -160,15 +170,19 @@ class VmService : Service() {
             repeat(600) {
                 if (process !== p) return@thread
                 if (vnc.exists()) {
-                    val session = VmState.Running(System.currentTimeMillis(), autoEnter = fresh)
+                    val session = VmState.Running(System.currentTimeMillis(), autoEnter = fresh, recovery = recovery != null)
                     if (!state.compareAndSet(VmState.Starting, session)) return@thread
                     getSystemService(NotificationManager::class.java).notify(1, notification("Работает · " + machine.name(this)))
+                    if (!fresh) {
+                        watchFirmware(p, console, session)
+                        return@thread
+                    }
                     // The installer's "Press any key to boot from CD or DVD" times out in a few seconds.
                     // Slow phones may reach the prompt late. Stop sending keys shortly after the
                     // firmware starts a boot entry, but keep watching for a fallback to PXE.
                     var startedAt: Int? = null
                     var current = session
-                    if (fresh) repeat(200) { tick ->
+                    repeat(200) { tick ->
                         if (process !== p || !machine.isDiskFresh(this)) return@thread
                         val bootLog = runCatching {
                             RandomAccessFile(firmwareLog, "r").use { log ->
@@ -201,7 +215,58 @@ class VmService : Service() {
         }
     }
 
+    /** QEMU owns the private serial socket. It closes the stream when this VM exits. */
+    private fun watchFirmware(p: Process, console: File, session: VmState.Running) {
+        val shell = FirmwareShell()
+        var prompt = ""
+        var pressed = false
+        repeat(40) {
+            if (process !== p) return
+            LocalSocket().use { socket ->
+                try {
+                    socket.connect(LocalSocketAddress(console.path, LocalSocketAddress.Namespace.FILESYSTEM))
+                } catch (_: java.io.IOException) {
+                    Thread.sleep(100)
+                    return@repeat
+                }
+                try {
+                    val bytes = ByteArray(4096)
+                    while (process === p) {
+                        val count = socket.inputStream.read(bytes)
+                        if (count < 0 || process !== p) return
+                        val chunk = String(bytes, 0, count, Charsets.US_ASCII)
+                        if (session.recovery && !pressed) {
+                            prompt = (prompt + chunk).takeLast(8192)
+                            if ("Press any key to boot from CD or DVD" in prompt) {
+                                pressed = true
+                                runCatching { qmp(this, requireNotNull(active), "send-key", """{"keys":[{"type":"qcode","data":"ret"}]}""") }
+                            }
+                        }
+                        val command = shell.receive(chunk)
+                        if (command != null) {
+                            if (command == "map -r\r") Thread.sleep(2000)
+                            if (process !== p) return
+                            socket.outputStream.write(command.toByteArray(Charsets.US_ASCII))
+                            socket.outputStream.flush()
+                        }
+                        shell.failure?.let {
+                            state.compareAndSet(session, session.copy(bootError = it))
+                            return
+                        }
+                    }
+                } catch (_: java.io.IOException) {
+                    // A serial disconnect should never stop the VM or its VNC session.
+                }
+                return
+            }
+        }
+    }
+
     private fun finish(error: String?) {
+        active?.dir(this)?.let { dir ->
+            File(dir, "recovery.fd").delete()
+            File(dir, "recovery.iso").delete()
+        }
         ImageDownloads.releaseUnused(this)
         process = null
         wakeLock?.takeIf { it.isHeld }?.release()
