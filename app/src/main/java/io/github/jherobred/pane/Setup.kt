@@ -348,7 +348,7 @@ internal fun SetupScreen(machine: WindowsVm, action: SetupAction, onBack: () -> 
                         )
                     }
 
-                    if (!Engine.isReady(context) && !busy) Text("При первом запуске приложение также скачает QEMU.", color = Secondary)
+                    if (!Engine.isReady(context) && !busy && !Engine.bundled(context)) Text("При первом запуске приложение также скачает QEMU.", color = Secondary)
                     error?.let { Text(it, color = Pane.Danger) }
                     if (busy) {
                         val working = engine as? Engine.State.Working

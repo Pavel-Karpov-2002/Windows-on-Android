@@ -182,10 +182,27 @@ class WindowsVm(val id: String) {
         prepare(ctx, title, recreate) { stage ->
             val disk = File(stage, "disk.qcow2")
             VmMedia.copy(ctx, source, disk, onProgress)
-            VmMedia.qcow2(disk)
-            Engine.run(Engine.proot(ctx, listOf("qemu-img", "info", "-f", "qcow2", disk.path), listOf(stage.path)))
-            File(stage, "preinstalled").writeText("qcow2")
+            verifyDisk(ctx, stage, disk)
         }
+
+    // The USB installer publishes the file only after checking its hash. Use the same inode
+    // during staging so an interruption cannot lose the incoming image or require a second copy.
+    suspend fun importUsb(ctx: Context, title: String) {
+        val source = File(ctx.filesDir, "vms/$USB_IMAGE")
+        prepare(ctx, title, false) { stage ->
+            check(!store(ctx).alreadyPublished(source)) { "Диск уже подключён к другой машине." }
+            val disk = File(stage, "disk.qcow2")
+            Files.createLink(disk.toPath(), source.toPath())
+            verifyDisk(ctx, stage, disk)
+        }
+        source.delete()
+    }
+
+    private fun verifyDisk(ctx: Context, stage: File, disk: File) {
+        VmMedia.qcow2(disk)
+        Engine.run(Engine.proot(ctx, listOf("qemu-img", "info", "-f", "qcow2", disk.path), listOf(stage.path)))
+        File(stage, "preinstalled").writeText("qcow2")
+    }
 
     private suspend fun prepare(ctx: Context, title: String, recreate: Boolean, build: suspend (File) -> Unit) =
         withContext(Dispatchers.IO) {

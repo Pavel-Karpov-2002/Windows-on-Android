@@ -34,13 +34,18 @@ object Engine {
     private fun marker(ctx: Context) = File(ctx.filesDir, "engine.version")
     fun isReady(ctx: Context) = marker(ctx).let { it.exists() && it.readText() == VERSION }
 
+    private const val OFFLINE = "alpine-arm64.tgz"
+    fun bundled(ctx: Context) = Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a" &&
+        ctx.assets.list("").orEmpty().contains(OFFLINE)
+
     fun refresh(ctx: Context) {
         if (state.value !is State.Working) state.value = if (isReady(ctx)) State.Ready else State.Missing
     }
 
     suspend fun install(ctx: Context) = withContext(Dispatchers.IO) {
         if (state.value is State.Working) return@withContext
-        state.value = State.Working("Downloading Alpine Linux", -1f)
+        val offline = bundled(ctx)
+        state.value = State.Working(if (offline) "Распаковка QEMU" else "Загрузка Alpine Linux", -1f)
         runCatching {
             val arch = if (Build.SUPPORTED_ABIS[0] == "x86_64") "x86_64" else "aarch64"
             val (file, sha) = ROOTFS.getValue(arch)
@@ -48,26 +53,38 @@ object Engine {
             deleteTree(root)
             root.mkdirs()
             val tgz = File(ctx.cacheDir, file)
-            download("https://dl-cdn.alpinelinux.org/alpine/$ALPINE/releases/$arch/$file", tgz, sha)
-
-            state.value = State.Working("Unpacking", -1f)
-            run(ProcessBuilder("tar", "xzf", tgz.path, "-C", root.path))
-            tgz.delete()
+            try {
+                if (offline) {
+                    ctx.assets.open(OFFLINE).use { input -> tgz.outputStream().use { input.copyTo(it) } }
+                } else {
+                    download("https://dl-cdn.alpinelinux.org/alpine/$ALPINE/releases/$arch/$file", tgz, sha)
+                }
+                state.value = State.Working("Распаковка QEMU", -1f)
+                run(ProcessBuilder("tar", "xzf", tgz.path, "-C", root.path))
+            } finally {
+                tgz.delete()
+            }
             File(root, "etc/resolv.conf").writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
             File(root, "etc/apk/repositories").writeText(
                 "https://dl-cdn.alpinelinux.org/alpine/$ALPINE/main\nhttps://dl-cdn.alpinelinux.org/alpine/$ALPINE/community\n"
             )
 
             // apk buffers its output when piped, so per-package progress may only arrive at the end.
-            state.value = State.Working("Installing QEMU", -1f)
-            val step = Regex("""\((\d+)/(\d+)\) Installing (\S+)""")
-            run(proot(ctx, listOf("apk", "add", "-U", "--no-progress") + PACKAGES)) { line ->
-                step.find(line)?.let {
-                    val (i, n, pkg) = it.destructured
-                    state.value = State.Working("Installing $pkg", i.toFloat() / n.toFloat())
+            if (!offline) {
+                state.value = State.Working("Установка QEMU", -1f)
+                val step = Regex("""\((\d+)/(\d+)\) Installing (\S+)""")
+                run(proot(ctx, listOf("apk", "add", "-U", "--no-progress") + PACKAGES)) { line ->
+                    step.find(line)?.let {
+                        val (i, n, pkg) = it.destructured
+                        state.value = State.Working("Установка $pkg", i.toFloat() / n.toFloat())
+                    }
                 }
             }
-            check(File(root, "usr/bin/qemu-system-aarch64").exists()) { "QEMU is missing after install" }
+            for (file in listOf("usr/bin/qemu-system-aarch64", "usr/bin/qemu-img",
+                "usr/share/qemu/edk2-aarch64-code.fd", "usr/share/qemu/edk2-arm-vars.fd")) {
+                check(File(root, file).length() > 0) { "Не найден файл QEMU: $file" }
+            }
+            run(proot(ctx, listOf("qemu-system-aarch64", "--version")))
             marker(ctx).writeText(VERSION)
         }.onSuccess { state.value = State.Ready }
             .onFailure { state.value = State.Failed(it.message ?: it.toString()) }

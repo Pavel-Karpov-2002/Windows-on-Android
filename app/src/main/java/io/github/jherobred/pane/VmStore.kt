@@ -7,6 +7,8 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.util.UUID
 
+internal const val USB_IMAGE = "win11-ru.qcow2"
+
 /** A directory is a machine. Display names never become filesystem or socket paths. */
 internal class VmStore(private val root: File) {
     companion object {
@@ -54,6 +56,14 @@ internal class VmStore(private val root: File) {
                 "preparing-$id", "removed-$id" -> Engine.deleteTree(file)
             }
         }
+        // A crash between publishing the machine and unlinking the USB input must not
+        // let two machines open the same writable disk.
+        val usb = File(root, USB_IMAGE)
+        if (alreadyPublished(usb)) usb.delete()
+    }
+
+    fun alreadyPublished(file: File) = file.isFile && ids().any {
+        Files.isSameFile(file.toPath(), File(dir(it), "disk.qcow2").toPath())
     }
 
     suspend fun prepare(id: String, title: String, recreate: Boolean, build: suspend (File) -> Unit) {

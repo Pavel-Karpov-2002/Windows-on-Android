@@ -1,6 +1,12 @@
 package io.github.jherobred.pane
 
 import android.os.StatFs
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalView
+import java.io.File
+import kotlinx.coroutines.CancellationException
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -53,6 +59,59 @@ internal fun HomeScreen(onSetup: (String, SetupAction) -> Unit, onOpen: () -> Un
     var settingsOpen by remember { mutableStateOf(false) }
     var clearIso by remember { mutableStateOf(false) }
     val running = vm is VmState.Running || vm is VmState.Starting
+    val offline = remember { Engine.bundled(context) }
+    val usb = remember(refresh, vm) { offline && File(context.filesDir, "vms/$USB_IMAGE").isFile }
+    var importing by remember { mutableStateOf(false) }
+    var importError by remember { mutableStateOf<String?>(null) }
+    var importLabel by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    val view = LocalView.current
+    DisposableEffect(importing, view) {
+        val previous = view.keepScreenOn
+        if (importing) view.keepScreenOn = true
+        onDispose { view.keepScreenOn = previous }
+    }
+    fun launchDisk(uri: android.net.Uri?) {
+        if (importing || running) return
+        importing = true
+        importError = null
+        importLabel = "Подготовка QEMU"
+        scope.launch {
+            try {
+                val app = context.applicationContext
+                if (!Engine.isReady(app)) Engine.install(app)
+                check(Engine.isReady(app)) { (Engine.state.value as? Engine.State.Failed)?.message ?: "QEMU недоступен" }
+                val target = WindowsVm(VmStore.newId())
+                val store = WindowsVm.store(app)
+                val title = generateSequence(1) { it + 1 }.map {
+                    if (it == 1) "Windows 11 Pro RU" else "Windows 11 Pro RU · $it"
+                }.first { store.available(target.id, it) }
+                importLabel = "Проверка диска"
+                if (uri == null) target.importUsb(app, title)
+                else target.importDisk(app, uri, title, false) { fraction ->
+                    importLabel = if (fraction < 0) "Копирование диска" else "Копирование диска · ${(fraction * 100).toInt()} %"
+                }
+                VmService.start(context, target)
+                onOpen()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                importError = e.localizedMessage ?: "Не удалось подключить диск"
+            } finally {
+                importing = false
+                refresh++
+            }
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) launchDisk(uri)
+    }
+    if (importing) {
+        Box(Modifier.fillMaxSize().background(Workspace), contentAlignment = Alignment.Center) {
+            Text(importLabel, color = Pane.Accent, fontSize = 18.sp)
+        }
+        return
+    }
     val machines = remember(refresh, vm) { WindowsVm.store(context).ids().map { WindowsVm(it) } }
     val machine = remember(refresh, vm) {
         VmService.active?.takeIf { running } ?: WindowsVm.selected(context)
@@ -86,6 +145,14 @@ internal fun HomeScreen(onSetup: (String, SetupAction) -> Unit, onOpen: () -> Un
         ) {
             Text("Windows на Android", Modifier.semantics { heading() }, fontSize = 29.sp,
                 lineHeight = 34.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.SemiBold)
+            if (importError != null) Text(importError.orEmpty(), color = Pane.Danger)
+            if (offline && !running && created) {
+                if (usb) Button(onClick = { launchDisk(null) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Запустить Windows 11 Pro RU")
+                } else OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Подключить готовый диск с телефона")
+                }
+            }
             if (created) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("Мои машины · ${machines.size}", Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -118,10 +185,15 @@ internal fun HomeScreen(onSetup: (String, SetupAction) -> Unit, onOpen: () -> Un
                 if (running) Text("Завершите работу Windows, чтобы выбрать или создать другую машину.", color = Secondary, fontSize = 14.sp)
             }
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Surface)) {
-                DesktopBanner(machine.name(context))
+                DesktopBanner(if (!created && offline) "Windows 11 Pro RU" else machine.name(context))
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    if (!created) Text(status, fontWeight = FontWeight.Medium, color = Pane.Accent)
-                    if (!created) Text("Укажите имя и пароль. Загрузку Windows и подготовку диска приложение выполнит автоматически.",
+                    if (!created) Text(if (usb) "Готова к запуску" else if (offline) "Автономный запуск" else status,
+                        fontWeight = FontWeight.Medium, color = Pane.Accent)
+                    if (!created) Text(when {
+                        usb -> "Диск уже на телефоне. При первом запуске Windows предложит настроить учётную запись."
+                        offline -> "Выберите файл Win11-Pro-RU.qcow2 из комплекта. Диск скопируется один раз. Интернет не нужен."
+                        else -> "Укажите имя и пароль. Загрузку Windows и подготовку диска приложение выполнит автоматически."
+                    },
                         color = Secondary, fontSize = 15.sp, lineHeight = 21.sp)
                     if (failed) {
                         Text((vm as VmState.Failed).log.lineSequence().take(3).joinToString("\n"),
@@ -137,15 +209,24 @@ internal fun HomeScreen(onSetup: (String, SetupAction) -> Unit, onOpen: () -> Un
                                     VmService.start(context, machine)
                                     onOpen()
                                 }
+                                usb -> launchDisk(null)
+                                offline -> picker.launch(arrayOf("*/*"))
                                 else -> onSetup(machine.id, SetupAction.CREATE)
                             }
                         },
                     ) {
-                        Icon(if (created) Glyphs.Play else Glyphs.Download, null, Modifier.size(20.dp))
+                        Icon(if (created || offline) Glyphs.Play else Glyphs.Download, null, Modifier.size(20.dp))
                         Spacer(Modifier.width(10.dp))
-                        Text(action, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Text(when {
+                            !created && usb -> "Запустить Windows 11 Pro RU"
+                            !created && offline -> "Выбрать диск и запустить"
+                            else -> action
+                        }, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
+            }
+            if (!created && offline) TextButton(onClick = { onSetup(machine.id, SetupAction.CREATE) }) {
+                Text("Другие способы установки")
             }
             if (created && !running && machine.isDiskFresh(context)) {
                 OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = ActionShape,

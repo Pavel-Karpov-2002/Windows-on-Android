@@ -9,3 +9,8 @@ captures/
 *.keystore
 keystore.properties
 .env*
+app/src/main/assets/alpine-arm64.tgz
+*.qcow2
+*.iso
+*.wim
+*.raw

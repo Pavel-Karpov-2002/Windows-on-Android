@@ -25,6 +25,25 @@ class VmStoreTest {
         store.prepare(id, name, replace) { File(it, "disk.qcow2").writeText(content) }
     }
 
+    @Test fun usbDiskSurvivesInterruptedImportAndIsPublishedOnlyOnce() = runBlocking {
+        legacy()
+        val source = File(temp.root, USB_IMAGE).apply { writeText("ru") }
+        val interrupted = File(temp.root, "preparing-$second").apply { mkdirs() }
+        Files.createLink(File(interrupted, "disk.qcow2").toPath(), source.toPath())
+        store.recover()
+        assertTrue(source.isFile)
+        assertFalse(interrupted.exists())
+        assertFalse(store.alreadyPublished(source))
+        store.prepare(second, "Windows 11 Pro RU", false) {
+            Files.createLink(File(it, "disk.qcow2").toPath(), source.toPath())
+        }
+        assertTrue(store.alreadyPublished(source))
+        store.recover()
+        assertFalse(source.exists())
+        assertEquals("ru", disk(second).readText())
+        assertEquals("old", disk(first).readText())
+    }
+
     @Test fun legacyAndNewDisksSurviveIndependentRecreationAndDeletion() = runBlocking {
         legacy()
         assertEquals("Windows 11", store.name(first))
